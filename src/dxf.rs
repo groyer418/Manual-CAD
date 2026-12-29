@@ -1,0 +1,491 @@
+//! DXF（ASCII）の読み書き。
+//! レイヤー名・色（ACI＋TrueColor 420）・線種を保持する。
+//! 対応要素: LINE / CIRCLE / ARC / XLINE / DIMENSION / LWPOLYLINE / POLYLINE。
+
+use crate::{Entity, EntityKind, LayerDef, LineType, Vec2};
+
+fn linetype_name(lt: LineType) -> &'static str {
+    match lt {
+        LineType::Solid => "CONTINUOUS",
+        LineType::Dashed => "DASHED",
+        LineType::Center => "CENTER",
+        LineType::Phantom => "PHANTOM",
+        LineType::Dotted => "DOT",
+        LineType::LongDashed => "LONGDASH",
+    }
+}
+
+fn linetype_from_name(name: &str) -> LineType {
+    match name.to_ascii_uppercase().as_str() {
+        "DASHED" | "HIDDEN" | "HIDDEN2" => LineType::Dashed,
+        "CENTER" | "CENTER2" => LineType::Center,
+        "PHANTOM" | "PHANTOM2" => LineType::Phantom,
+        "DOT" | "DOTTED" => LineType::Dotted,
+        "LONGDASH" | "LONG_DASH" => LineType::LongDashed,
+        _ => LineType::Solid,
+    }
+}
+
+/// AutoCAD Color Index の代表色。最近傍で選ぶ。
+const ACI: &[(i32, [u8; 3])] = &[
+    (1, [255, 0, 0]),
+    (2, [255, 255, 0]),
+    (3, [0, 255, 0]),
+    (4, [0, 255, 255]),
+    (5, [0, 0, 255]),
+    (6, [255, 0, 255]),
+    (7, [255, 255, 255]),
+    (8, [128, 128, 128]),
+    (9, [192, 192, 192]),
+    (30, [255, 128, 0]),
+    (40, [255, 191, 0]),
+    (50, [255, 255, 128]),
+    (90, [128, 255, 0]),
+    (130, [0, 255, 128]),
+    (150, [0, 191, 255]),
+    (170, [0, 128, 255]),
+    (190, [128, 0, 255]),
+    (210, [255, 0, 128]),
+    (250, [51, 51, 51]),
+    (251, [80, 80, 80]),
+    (252, [105, 105, 105]),
+    (253, [130, 130, 130]),
+    (254, [190, 190, 190]),
+    (255, [255, 255, 255]),
+];
+
+fn rgb_to_aci(rgb: [u8; 3]) -> i32 {
+    ACI.iter()
+        .min_by_key(|(_, c)| {
+            let dr = rgb[0] as i32 - c[0] as i32;
+            let dg = rgb[1] as i32 - c[1] as i32;
+            let db = rgb[2] as i32 - c[2] as i32;
+            dr * dr + dg * dg + db * db
+        })
+        .map(|(code, _)| *code)
+        .unwrap_or(7)
+}
+
+fn aci_to_rgb(code: i32) -> [u8; 3] {
+    let code = code.abs();
+    ACI.iter().find(|(c, _)| *c == code).map(|(_, rgb)| *rgb).unwrap_or([200, 200, 200])
+}
+
+fn pack_true_color(rgb: [u8; 3]) -> i32 {
+    ((rgb[0] as i32) << 16) | ((rgb[1] as i32) << 8) | rgb[2] as i32
+}
+
+fn unpack_true_color(v: i32) -> [u8; 3] {
+    [((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8]
+}
+
+struct DxfWriter {
+    out: String,
+}
+
+impl DxfWriter {
+    fn pair(&mut self, code: i32, value: &str) {
+        self.out.push_str(&format!("{code}\n{value}\n"));
+    }
+    fn f(&mut self, code: i32, value: f64) {
+        self.pair(code, &format!("{value:.6}"));
+    }
+    fn i(&mut self, code: i32, value: i32) {
+        self.pair(code, &value.to_string());
+    }
+}
+
+pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
+    let mut w = DxfWriter { out: String::new() };
+    // HEADER
+    w.pair(0, "SECTION");
+    w.pair(2, "HEADER");
+    w.pair(9, "$ACADVER");
+    w.pair(1, "AC1015");
+    w.pair(9, "$INSUNITS");
+    w.i(70, 4); // mm
+    w.pair(0, "ENDSEC");
+
+    // TABLES: LTYPE + LAYER
+    w.pair(0, "SECTION");
+    w.pair(2, "TABLES");
+    w.pair(0, "TABLE");
+    w.pair(2, "LTYPE");
+    w.i(70, LineType::ALL.len() as i32);
+    for lt in LineType::ALL {
+        w.pair(0, "LTYPE");
+        w.pair(2, linetype_name(lt));
+        w.i(70, 0);
+        w.pair(3, lt.label());
+        w.i(72, 65);
+        let pattern: &[f64] = match lt {
+            LineType::Solid => &[],
+            LineType::Dashed => &[7.0, -3.5],
+            LineType::Center => &[18.0, -3.0, 3.5, -3.0],
+            LineType::Phantom => &[18.0, -3.0, 3.5, -3.0, 3.5, -3.0],
+            LineType::Dotted => &[0.0, -3.0],
+            LineType::LongDashed => &[14.0, -4.0],
+        };
+        w.i(73, pattern.len() as i32);
+        w.f(40, pattern.iter().map(|v| v.abs()).sum());
+        for v in pattern {
+            w.f(49, *v);
+        }
+    }
+    w.pair(0, "ENDTAB");
+
+    w.pair(0, "TABLE");
+    w.pair(2, "LAYER");
+    w.i(70, layers.len() as i32);
+    for l in layers {
+        w.pair(0, "LAYER");
+        w.pair(2, &l.name);
+        w.i(70, if l.locked { 4 } else { 0 });
+        let aci = rgb_to_aci(l.color);
+        w.i(62, if l.visible { aci } else { -aci });
+        w.i(420, pack_true_color(l.color));
+        w.pair(6, linetype_name(l.linetype));
+    }
+    w.pair(0, "ENDTAB");
+    w.pair(0, "ENDSEC");
+
+    // ENTITIES
+    w.pair(0, "SECTION");
+    w.pair(2, "ENTITIES");
+    for e in entities {
+        let common = |w: &mut DxfWriter| {
+            w.pair(8, &e.layer);
+            match e.color_override {
+                Some(rgb) => {
+                    w.i(62, rgb_to_aci(rgb));
+                    w.i(420, pack_true_color(rgb));
+                }
+                None => w.i(62, 256), // BYLAYER
+            }
+            match e.linetype_override {
+                Some(lt) => w.pair(6, linetype_name(lt)),
+                None => w.pair(6, "BYLAYER"),
+            }
+        };
+        match &e.kind {
+            EntityKind::Line { start, end } => {
+                w.pair(0, "LINE");
+                common(&mut w);
+                w.f(10, start.x);
+                w.f(20, start.y);
+                w.f(30, 0.0);
+                w.f(11, end.x);
+                w.f(21, end.y);
+                w.f(31, 0.0);
+            }
+            EntityKind::XLine { origin, dir } => {
+                let len = dir.x.hypot(dir.y).max(1e-9);
+                w.pair(0, "XLINE");
+                common(&mut w);
+                w.f(10, origin.x);
+                w.f(20, origin.y);
+                w.f(30, 0.0);
+                w.f(11, dir.x / len);
+                w.f(21, dir.y / len);
+                w.f(31, 0.0);
+            }
+            EntityKind::Circle { center, radius } => {
+                w.pair(0, "CIRCLE");
+                common(&mut w);
+                w.f(10, center.x);
+                w.f(20, center.y);
+                w.f(30, 0.0);
+                w.f(40, *radius);
+            }
+            EntityKind::Arc { center, radius, start_angle, end_angle } => {
+                w.pair(0, "ARC");
+                common(&mut w);
+                w.f(10, center.x);
+                w.f(20, center.y);
+                w.f(30, 0.0);
+                w.f(40, *radius);
+                w.f(50, start_angle.to_degrees());
+                w.f(51, end_angle.to_degrees());
+            }
+            EntityKind::Dimension { start, end, offset } => {
+                let (da, db) = crate::dimension_line_points(*start, *end, *offset);
+                let dist = (end.x - start.x).hypot(end.y - start.y);
+                w.pair(0, "DIMENSION");
+                common(&mut w);
+                w.pair(2, "");
+                w.f(10, da.x);
+                w.f(20, da.y);
+                w.f(30, 0.0);
+                w.f(11, (da.x + db.x) * 0.5);
+                w.f(21, (da.y + db.y) * 0.5);
+                w.f(31, 0.0);
+                w.i(70, 0);
+                w.pair(1, &format!("{dist:.1}"));
+                w.f(13, start.x);
+                w.f(23, start.y);
+                w.f(33, 0.0);
+                w.f(14, end.x);
+                w.f(24, end.y);
+                w.f(34, 0.0);
+            }
+        }
+    }
+    w.pair(0, "ENDSEC");
+    w.pair(0, "EOF");
+    w.out
+}
+
+// ---------- 読み込み ----------
+
+type Pair = (i32, String);
+
+fn parse_pairs(text: &str) -> Vec<Pair> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        if let Ok(code) = lines[i].trim().parse::<i32>() {
+            pairs.push((code, lines[i + 1].trim().to_string()));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    pairs
+}
+
+fn get_f(fields: &[Pair], code: i32) -> Option<f64> {
+    fields.iter().find(|(c, _)| *c == code).and_then(|(_, v)| v.parse().ok())
+}
+fn get_i(fields: &[Pair], code: i32) -> Option<i32> {
+    fields.iter().find(|(c, _)| *c == code).and_then(|(_, v)| v.parse().ok())
+}
+fn get_s<'a>(fields: &'a [Pair], code: i32) -> Option<&'a str> {
+    fields.iter().find(|(c, _)| *c == code).map(|(_, v)| v.as_str())
+}
+
+pub fn parse_dxf(text: &str) -> Result<(Vec<LayerDef>, Vec<Entity>), String> {
+    let pairs = parse_pairs(text);
+    if pairs.is_empty() {
+        return Err("DXFとして読めませんでした。".into());
+    }
+    let mut layers: Vec<LayerDef> = Vec::new();
+    let mut entities: Vec<Entity> = Vec::new();
+    let mut section = String::new();
+    let mut next_id = 1000usize;
+    let mut mk_id = || {
+        next_id += 1;
+        format!("e{next_id}")
+    };
+
+    let mut i = 0;
+    while i < pairs.len() {
+        let (code, value) = &pairs[i];
+        if *code == 0 && value == "SECTION" {
+            if let Some((2, name)) = pairs.get(i + 1) {
+                section = name.clone();
+            }
+            i += 2;
+            continue;
+        }
+        if *code == 0 && value == "ENDSEC" {
+            section.clear();
+            i += 1;
+            continue;
+        }
+        if *code != 0 {
+            i += 1;
+            continue;
+        }
+        // レコード収集: 次の code 0 まで
+        let kind = value.clone();
+        let start = i + 1;
+        let mut j = start;
+        while j < pairs.len() && pairs[j].0 != 0 {
+            j += 1;
+        }
+        let fields = &pairs[start..j];
+
+        if section == "TABLES" && kind == "LAYER" {
+            if let Some(name) = get_s(fields, 2) {
+                let aci = get_i(fields, 62).unwrap_or(7);
+                let color = get_i(fields, 420).map(unpack_true_color).unwrap_or_else(|| aci_to_rgb(aci));
+                layers.push(LayerDef {
+                    name: name.to_string(),
+                    color,
+                    visible: aci >= 0,
+                    locked: get_i(fields, 70).unwrap_or(0) & 4 != 0,
+                    linetype: get_s(fields, 6).map(linetype_from_name).unwrap_or(LineType::Solid),
+                });
+            }
+        } else if section == "ENTITIES" {
+            let layer = get_s(fields, 8).unwrap_or("0").to_string();
+            let color_override = match get_i(fields, 420) {
+                Some(v) => Some(unpack_true_color(v)),
+                None => match get_i(fields, 62) {
+                    Some(c) if c != 256 && c != 0 => Some(aci_to_rgb(c)),
+                    _ => None,
+                },
+            };
+            let linetype_override = match get_s(fields, 6) {
+                Some(name) if !name.eq_ignore_ascii_case("BYLAYER") => Some(linetype_from_name(name)),
+                _ => None,
+            };
+            let mut push = |kind: EntityKind, entities: &mut Vec<Entity>| {
+                entities.push(Entity {
+                    id: mk_id(),
+                    layer: layer.clone(),
+                    color_override,
+                    linetype_override,
+                    locked: false,
+                    kind,
+                });
+            };
+            match kind.as_str() {
+                "LINE" => {
+                    if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                        (get_f(fields, 10), get_f(fields, 20), get_f(fields, 11), get_f(fields, 21))
+                    {
+                        push(EntityKind::Line { start: Vec2 { x: x1, y: y1 }, end: Vec2 { x: x2, y: y2 } }, &mut entities);
+                    }
+                }
+                "XLINE" => {
+                    if let (Some(x), Some(y), Some(dx), Some(dy)) =
+                        (get_f(fields, 10), get_f(fields, 20), get_f(fields, 11), get_f(fields, 21))
+                    {
+                        push(EntityKind::XLine { origin: Vec2 { x, y }, dir: Vec2 { x: dx, y: dy } }, &mut entities);
+                    }
+                }
+                "CIRCLE" => {
+                    if let (Some(x), Some(y), Some(r)) = (get_f(fields, 10), get_f(fields, 20), get_f(fields, 40)) {
+                        push(EntityKind::Circle { center: Vec2 { x, y }, radius: r }, &mut entities);
+                    }
+                }
+                "ARC" => {
+                    if let (Some(x), Some(y), Some(r)) = (get_f(fields, 10), get_f(fields, 20), get_f(fields, 40)) {
+                        push(
+                            EntityKind::Arc {
+                                center: Vec2 { x, y },
+                                radius: r,
+                                start_angle: get_f(fields, 50).unwrap_or(0.0).to_radians(),
+                                end_angle: get_f(fields, 51).unwrap_or(360.0).to_radians(),
+                            },
+                            &mut entities,
+                        );
+                    }
+                }
+                "DIMENSION" => {
+                    if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                        (get_f(fields, 13), get_f(fields, 23), get_f(fields, 14), get_f(fields, 24))
+                    {
+                        let start = Vec2 { x: x1, y: y1 };
+                        let end = Vec2 { x: x2, y: y2 };
+                        let dx = end.x - start.x;
+                        let dy = end.y - start.y;
+                        let len = dx.hypot(dy).max(1e-9);
+                        let offset = match (get_f(fields, 10), get_f(fields, 20)) {
+                            (Some(px), Some(py)) => (-dy * (px - start.x) + dx * (py - start.y)) / len,
+                            _ => 15.0,
+                        };
+                        push(EntityKind::Dimension { start, end, offset }, &mut entities);
+                    }
+                }
+                "LWPOLYLINE" => {
+                    let mut pts: Vec<Vec2> = Vec::new();
+                    let mut cur: Option<f64> = None;
+                    for (c, v) in fields {
+                        if *c == 10 {
+                            cur = v.parse().ok();
+                        } else if *c == 20 {
+                            if let (Some(x), Ok(y)) = (cur, v.parse::<f64>()) {
+                                pts.push(Vec2 { x, y });
+                            }
+                            cur = None;
+                        }
+                    }
+                    let closed = get_i(fields, 70).unwrap_or(0) & 1 != 0;
+                    let n = pts.len();
+                    for k in 0..n.saturating_sub(1) {
+                        push(EntityKind::Line { start: pts[k], end: pts[k + 1] }, &mut entities);
+                    }
+                    if closed && n > 2 {
+                        push(EntityKind::Line { start: pts[n - 1], end: pts[0] }, &mut entities);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = j;
+    }
+
+    // 要素が使うレイヤーが表に無ければ補う
+    for e in &entities {
+        if !layers.iter().any(|l| l.name == e.layer) {
+            layers.push(LayerDef {
+                name: e.layer.clone(),
+                color: [200, 220, 200],
+                visible: true,
+                locked: false,
+                linetype: LineType::Solid,
+            });
+        }
+    }
+    if layers.is_empty() {
+        layers.push(LayerDef {
+            name: "OUTLINE".into(),
+            color: [120, 255, 160],
+            visible: true,
+            locked: false,
+            linetype: LineType::Solid,
+        });
+    }
+    Ok((layers, entities))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_keeps_layer_color_linetype() {
+        let layers = vec![
+            LayerDef { name: "OUTLINE".into(), color: [120, 255, 160], visible: true, locked: false, linetype: LineType::Solid },
+            LayerDef { name: "CENTER".into(), color: [255, 110, 110], visible: true, locked: false, linetype: LineType::Center },
+        ];
+        let entities = vec![
+            Entity {
+                id: "e1".into(),
+                layer: "OUTLINE".into(),
+                color_override: Some([255, 200, 40]),
+                linetype_override: Some(LineType::Dashed),
+                locked: false,
+                kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 } },
+            },
+            Entity {
+                id: "c1".into(),
+                layer: "CENTER".into(),
+                color_override: None,
+                linetype_override: None,
+                locked: false,
+                kind: EntityKind::Circle { center: Vec2 { x: 50.0, y: 30.0 }, radius: 10.0 },
+            },
+            Entity {
+                id: "d1".into(),
+                layer: "OUTLINE".into(),
+                color_override: None,
+                linetype_override: None,
+                locked: false,
+                kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0 },
+            },
+        ];
+        let text = write_dxf(&layers, &entities);
+        let (layers2, entities2) = parse_dxf(&text).unwrap();
+        assert_eq!(layers2.len(), 2);
+        assert_eq!(layers2[0].color, [120, 255, 160]);
+        assert_eq!(layers2[1].linetype, LineType::Center);
+        assert_eq!(entities2.len(), 3);
+        assert_eq!(entities2[0].color_override, Some([255, 200, 40]));
+        assert_eq!(entities2[0].linetype_override, Some(LineType::Dashed));
+        assert!(matches!(entities2[2].kind, EntityKind::Dimension { offset, .. } if (offset + 15.0).abs() < 0.01));
+    }
+}

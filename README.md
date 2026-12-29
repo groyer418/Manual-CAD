@@ -4,9 +4,14 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v0.5 画面](docs/Manual-CAD-v0.5-ss.png)
+![Manual-CAD v0.6 画面](docs/Manual-CAD-v0.6-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v0.5.exe](Manual-CAD-v0.5.exe)
+ビルド済みEXE: [Manual-CAD-v0.6.exe](Manual-CAD-v0.6.exe)
+
+## v0.6
+
+- 図面の保存・読込（JSON。レイヤー・色・線種・部品まで保持。AIが出力した要素JSON配列も読込可）
+- DXF読み書き（レイヤー・色・線種を保持。LINE/CIRCLE/ARC/XLINE/DIMENSION、読込はLWPOLYLINEも対応）
 
 ## v0.5
 

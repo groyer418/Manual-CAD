@@ -1,3 +1,5 @@
+mod dxf;
+
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +92,14 @@ pub struct PartDef {
     pub name: String,
     pub anchor: Vec2,
     pub entities: Vec<Entity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrawingFile {
+    pub version: String,
+    pub layers: Vec<LayerDef>,
+    pub entities: Vec<Entity>,
+    pub parts: Vec<PartDef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +410,104 @@ impl CadApp {
                 });
                 self.cmd_log.push(format!("フィレット R={radius:.1} を追加しました。"));
             }
+        }
+    }
+
+    fn save_native(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Manual-CAD図面", &["json"])
+            .set_file_name("drawing.json")
+            .save_file()
+        else {
+            return;
+        };
+        let data = DrawingFile {
+            version: "0.6".into(),
+            layers: self.layers.clone(),
+            entities: self.entities.clone(),
+            parts: self.parts.clone(),
+        };
+        match serde_json::to_string_pretty(&data) {
+            Ok(text) => match std::fs::write(&path, text) {
+                Ok(()) => self.cmd_log.push(format!("保存しました: {}", path.display())),
+                Err(e) => self.cmd_log.push(format!("保存に失敗しました: {e}")),
+            },
+            Err(e) => self.cmd_log.push(format!("保存に失敗しました: {e}")),
+        }
+    }
+
+    fn load_native(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Manual-CAD図面", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                // 図面ファイル形式と、要素だけのJSON配列（AI出力）の両方を受ける
+                let parsed = serde_json::from_str::<DrawingFile>(&text).map(|d| (d.layers, d.entities, d.parts)).or_else(|_| {
+                    serde_json::from_str::<Vec<Entity>>(&text).map(|ents| (self.layers.clone(), ents, self.parts.clone()))
+                });
+                match parsed {
+                    Ok((layers, entities, parts)) => {
+                        self.push_undo();
+                        self.layers = layers;
+                        self.entities = entities;
+                        self.parts = parts;
+                        self.selected_part = 0;
+                        self.selected_ids.clear();
+                        if let Some(first) = self.layers.first() {
+                            self.active_layer = first.name.clone();
+                        }
+                        self.cmd_log.push(format!("読み込みました: {}（要素{}件）", path.display(), self.entities.len()));
+                    }
+                    Err(e) => self.cmd_log.push(format!("読み込みに失敗しました: {e}")),
+                }
+            }
+            Err(e) => self.cmd_log.push(format!("読み込みに失敗しました: {e}")),
+        }
+    }
+
+    fn export_dxf(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("DXF", &["dxf"])
+            .set_file_name("drawing.dxf")
+            .save_file()
+        else {
+            return;
+        };
+        let text = dxf::write_dxf(&self.layers, &self.entities);
+        match std::fs::write(&path, text) {
+            Ok(()) => self.cmd_log.push(format!("DXFを書き出しました: {}", path.display())),
+            Err(e) => self.cmd_log.push(format!("DXF書き出しに失敗しました: {e}")),
+        }
+    }
+
+    fn import_dxf(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).pick_file() else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match dxf::parse_dxf(&text) {
+                Ok((layers, entities)) => {
+                    self.push_undo();
+                    self.layers = layers;
+                    self.entities = entities;
+                    self.selected_ids.clear();
+                    if let Some(first) = self.layers.first() {
+                        self.active_layer = first.name.clone();
+                    }
+                    self.cmd_log.push(format!(
+                        "DXFを読み込みました: {}（レイヤー{}件・要素{}件）",
+                        path.display(),
+                        self.layers.len(),
+                        self.entities.len()
+                    ));
+                }
+                Err(e) => self.cmd_log.push(format!("DXF読み込みに失敗しました: {e}")),
+            },
+            Err(e) => self.cmd_log.push(format!("DXF読み込みに失敗しました: {e}")),
         }
     }
 
@@ -822,6 +930,22 @@ impl eframe::App for CadApp {
         });
 
         egui::SidePanel::left("browser_panel").min_width(300.0).show(ctx, |ui| {
+            ui.heading("ファイル");
+            ui.horizontal(|ui| {
+                if ui.button("保存").clicked() {
+                    self.save_native();
+                }
+                if ui.button("読込").clicked() {
+                    self.load_native();
+                }
+                if ui.button("DXF書出").clicked() {
+                    self.export_dxf();
+                }
+                if ui.button("DXF読込").clicked() {
+                    self.import_dxf();
+                }
+            });
+            ui.separator();
             ui.heading("レイヤー（色）");
             for l in &mut self.layers {
                 ui.horizontal(|ui| {
@@ -1324,7 +1448,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v0.5（寸法・線種・日本語アイコン）",
+        "Manual-CAD v0.6（保存・DXF・寸法・線種）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
