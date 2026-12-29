@@ -905,37 +905,47 @@ impl eframe::App for CadApp {
                     ui.label(line);
                 }
             });
-            ui.horizontal(|ui| {
-                ui.set_height(28.0);
-                ui.label("コマンド:");
-                let edit_width = (ui.available_width() - 72.0).max(160.0);
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.command_input).desired_width(edit_width));
-                if resp.has_focus() {
-                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.cmd_history.is_empty() {
-                        let next = self.history_idx.map(|i| i.saturating_sub(1)).unwrap_or(self.cmd_history.len() - 1);
-                        self.history_idx = Some(next);
-                        self.command_input = self.cmd_history[next].clone();
-                    }
-                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                        if let Some(i) = self.history_idx {
-                            if i + 1 < self.cmd_history.len() {
-                                self.history_idx = Some(i + 1);
-                                self.command_input = self.cmd_history[i + 1].clone();
-                            } else {
-                                self.history_idx = None;
-                                self.command_input.clear();
-                            }
+            let row_width = ui.available_width();
+            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(row_width, 30.0), egui::Sense::hover());
+            let label_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(72.0, 26.0));
+            let button_rect = egui::Rect::from_min_size(
+                egui::pos2(row_rect.right() - 64.0, row_rect.top()),
+                egui::vec2(64.0, 26.0),
+            );
+            let edit_rect = egui::Rect::from_min_max(
+                egui::pos2(label_rect.right() + 4.0, row_rect.top()),
+                egui::pos2(button_rect.left() - 6.0, row_rect.top() + 26.0),
+            );
+            ui.put(label_rect, egui::Label::new("コマンド:"));
+            let resp = ui.put(
+                edit_rect,
+                egui::TextEdit::singleline(&mut self.command_input).desired_width(edit_rect.width()),
+            );
+            if resp.has_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.cmd_history.is_empty() {
+                    let next = self.history_idx.map(|i| i.saturating_sub(1)).unwrap_or(self.cmd_history.len() - 1);
+                    self.history_idx = Some(next);
+                    self.command_input = self.cmd_history[next].clone();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    if let Some(i) = self.history_idx {
+                        if i + 1 < self.cmd_history.len() {
+                            self.history_idx = Some(i + 1);
+                            self.command_input = self.cmd_history[i + 1].clone();
+                        } else {
+                            self.history_idx = None;
+                            self.command_input.clear();
                         }
                     }
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.execute_command();
-                    resp.request_focus();
-                }
-                if ui.add_sized([60.0, 24.0], egui::Button::new("実行")).clicked() {
-                    self.execute_command();
-                }
-            });
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.execute_command();
+                resp.request_focus();
+            }
+            if ui.put(button_rect, egui::Button::new("実行")).clicked() {
+                self.execute_command();
+            }
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1175,7 +1185,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v0.4（線種・日本語アイコン・部品配置）",
+        "Manual-CAD v0.4.1（線種・日本語アイコン・部品配置）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

@@ -4,9 +4,13 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v0.4 画面](docs/Manual-CAD-v0.4-ss.png)
+![Manual-CAD v0.4.1 画面](docs/Manual-CAD-v0.4.1-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v0.4.exe](Manual-CAD-v0.4.exe)
+ビルド済みEXE: [Manual-CAD-v0.4.1.exe](Manual-CAD-v0.4.1.exe)
+
+## v0.4.1
+
+- 下部コマンド欄のラベル・入力欄・実行ボタンの高さと位置を固定してずれを修正
 
 ## v0.4 の機能
 
