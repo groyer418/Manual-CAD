@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod dxf;
 
 use eframe::egui;
@@ -163,6 +164,7 @@ struct CadApp {
     array_count: usize,
     canvas_rect: egui::Rect,
     show_parts_window: bool,
+    current_path: Option<std::path::PathBuf>,
     fillet_radius: f64,
     chamfer_dist: f64,
     osnap_enabled: bool,
@@ -265,6 +267,7 @@ impl Default for CadApp {
             array_count: 6,
             canvas_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             show_parts_window: false,
+            current_path: None,
             fillet_radius: 5.0,
             chamfer_dist: 5.0,
             osnap_enabled: true,
@@ -574,6 +577,111 @@ impl CadApp {
         match save_part_library(&self.parts) {
             Ok(path) => self.cmd_log.push(format!("部品ライブラリを本体へ記録しました: {}", path.display())),
             Err(e) => self.cmd_log.push(format!("部品ライブラリの記録に失敗しました: {e}")),
+        }
+    }
+
+    fn save_to_path(&mut self, path: &std::path::Path) {
+        // 拡張子なしで保存された場合は既定のDXFとして .dxf を補う。
+        // 補わないと中身DXFの無拡張子ファイルになり、開く側がJSONとして読んで失敗する。
+        let owned;
+        let path = if path.extension().is_none() {
+            owned = path.with_extension("dxf");
+            &owned
+        } else {
+            path
+        };
+        let is_json = path.extension().map(|e| e.eq_ignore_ascii_case("json")).unwrap_or(false);
+        let text = if is_json {
+            let data = DrawingFile { version: "0.6".into(), layers: self.layers.clone(), entities: self.entities.clone(), parts: Vec::new() };
+            match serde_json::to_string_pretty(&data) { Ok(t) => t, Err(e) => { self.cmd_log.push(format!("保存に失敗しました: {e}")); return; } }
+        } else {
+            dxf::write_dxf(&self.layers, &self.entities)
+        };
+        match std::fs::write(path, text) {
+            Ok(()) => {
+                self.current_path = Some(path.to_path_buf());
+                self.cmd_log.push(format!("保存しました: {}", path.display()));
+            }
+            Err(e) => self.cmd_log.push(format!("保存に失敗しました: {e}")),
+        }
+    }
+
+    /// 上書き保存（Windows標準 Ctrl+S）。未保存なら名前を付けて保存（既定DXF）。
+    fn save_overwrite(&mut self) {
+        if let Some(path) = self.current_path.clone() {
+            self.save_to_path(&path);
+        } else {
+            self.save_as();
+        }
+    }
+
+    /// 名前を付けて保存（Ctrl+Shift+S）。既定はDXF。
+    fn save_as(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("DXF図面", &["dxf"])
+            .add_filter("Manual-CAD図面(JSON)", &["json"])
+            .set_file_name("drawing.dxf")
+            .save_file()
+        else { return; };
+        self.save_to_path(&path);
+    }
+
+    /// 開く（Ctrl+O）。DXF/JSONを拡張子で自動判定。
+    fn open_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("図面(DXF/JSON)", &["dxf", "json"])
+            .add_filter("DXF図面", &["dxf"])
+            .add_filter("Manual-CAD図面(JSON)", &["json"])
+            .pick_file()
+        else { return; };
+        // 拡張子で判定し、拡張子が無い/未知の場合は中身（DXFのSECTION）で判定する。
+        let is_dxf = match path.extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("dxf") => true,
+            Some(e) if e.eq_ignore_ascii_case("json") => false,
+            _ => std::fs::read_to_string(&path)
+                .map(|t| t.lines().take(20).any(|l| l.trim() == "SECTION"))
+                .unwrap_or(false),
+        };
+        if is_dxf {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match dxf::parse_dxf(&text) {
+                    Ok((layers, entities)) => {
+                        self.push_undo();
+                        self.layers = layers;
+                        self.entities = entities;
+                        self.selected_ids.clear();
+                        if let Some(first) = self.layers.first() { self.active_layer = first.name.clone(); }
+                        self.current_path = Some(path.clone());
+                        self.cmd_log.push(format!("読み込みました: {}（要素{}件）", path.display(), self.entities.len()));
+                    }
+                    Err(e) => self.cmd_log.push(format!("読み込みに失敗しました: {e}")),
+                },
+                Err(e) => self.cmd_log.push(format!("読み込みに失敗しました: {e}")),
+            }
+        } else {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let parsed = serde_json::from_str::<DrawingFile>(&text).map(|d| (d.layers, d.entities, d.parts)).or_else(|_| {
+                        serde_json::from_str::<Vec<Entity>>(&text).map(|ents| (self.layers.clone(), ents, Vec::new()))
+                    });
+                    match parsed {
+                        Ok((layers, entities, parts)) => {
+                            self.push_undo();
+                            self.layers = layers;
+                            self.entities = entities;
+                            for part in parts {
+                                if !self.parts.iter().any(|p| p.name == part.name) { self.parts.push(part); }
+                            }
+                            self.selected_ids.clear();
+                            if let Some(first) = self.layers.first() { self.active_layer = first.name.clone(); }
+                            self.current_path = Some(path.clone());
+                            self.cmd_log.push(format!("読み込みました: {}（要素{}件）", path.display(), self.entities.len()));
+                        }
+                        Err(e) => self.cmd_log.push(format!("読み込みに失敗しました: {e}")),
+                    }
+                }
+                Err(e) => self.cmd_log.push(format!("読み込みに失敗しました: {e}")),
+            }
         }
     }
 
@@ -899,6 +1007,69 @@ impl CadApp {
         self.cmd_log.push("全体表示にしました。".into());
     }
 
+    fn generate_outer_dims(&mut self) {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+
+        for e in &self.entities {
+            if e.layer == "DIM" {
+                continue;
+            }
+            match &e.kind {
+                EntityKind::Line { start, end } => {
+                    min_x = min_x.min(start.x).min(end.x);
+                    max_x = max_x.max(start.x).max(end.x);
+                    min_y = min_y.min(start.y).min(end.y);
+                    max_y = max_y.max(start.y).max(end.y);
+                }
+                EntityKind::Circle { center, radius } => {
+                    min_x = min_x.min(center.x - radius);
+                    max_x = max_x.max(center.x + radius);
+                    min_y = min_y.min(center.y - radius);
+                    max_y = max_y.max(center.y + radius);
+                }
+                _ => {}
+            }
+        }
+
+        if !min_x.is_finite() {
+            self.cmd_log.push("AUTODIM: 対象図形がありません。".into());
+            return;
+        }
+
+        self.entities.retain(|e| {
+            !(e.layer == "DIM" && !e.locked && e.id.starts_with("autodim_"))
+        });
+
+        self.entities.push(Entity {
+            id: "autodim_w".into(),
+            layer: "DIM".into(),
+            color_override: None,
+            linetype_override: None,
+            locked: false,
+            kind: EntityKind::Dimension {
+                start: Vec2 { x: min_x, y: min_y },
+                end: Vec2 { x: max_x, y: min_y },
+                offset: -15.0,
+            },
+        });
+        self.entities.push(Entity {
+            id: "autodim_h".into(),
+            layer: "DIM".into(),
+            color_override: None,
+            linetype_override: None,
+            locked: false,
+            kind: EntityKind::Dimension {
+                start: Vec2 { x: max_x, y: min_y },
+                end: Vec2 { x: max_x, y: max_y },
+                offset: -15.0,
+            },
+        });
+        self.cmd_log.push("AUTODIM: 外形の幅・高さ寸法を生成しました。".into());
+    }
+
     fn execute_command(&mut self) {
         let raw = self.command_input.trim().to_string();
         if raw.is_empty() {
@@ -959,6 +1130,9 @@ impl CadApp {
         }
         let parts: Vec<&str> = raw.split_whitespace().collect();
         match parts[0].to_uppercase().as_str() {
+            "AUTODIM" => {
+                self.generate_outer_dims();
+            }
             "L" => { self.tool = ToolMode::Line; self.pending_point = None; }
             "XL" => { self.tool = ToolMode::XLine; self.pending_point = None; }
             "C" => { self.tool = ToolMode::Circle; self.pending_point = None; }
@@ -1186,6 +1360,9 @@ enum IconKind {
     Redo,
     Snap,
     Ortho,
+    Open,
+    Save,
+    SaveAs,
 }
 
 /// グループボタン: 本体クリックで現在の工具、右の三角クリックで切り替えメニュー。
@@ -1361,6 +1538,26 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: e
             painter.line_segment([p(-10.0, 10.0), p(11.0, 10.0)], s);
             painter.rect_stroke(egui::Rect::from_min_size(p(-10.0, 3.0), egui::vec2(7.0, 7.0)), 0.0, thin);
         }
+        IconKind::Open => {
+            // フォルダ
+            painter.line_segment([p(-12.0, 8.0), p(-12.0, -6.0)], s);
+            painter.line_segment([p(-12.0, -6.0), p(-4.0, -6.0)], s);
+            painter.line_segment([p(-4.0, -6.0), p(-1.0, -2.0)], s);
+            painter.line_segment([p(-1.0, -2.0), p(12.0, -2.0)], s);
+            painter.line_segment([p(12.0, -2.0), p(9.0, 8.0)], s);
+            painter.line_segment([p(9.0, 8.0), p(-12.0, 8.0)], s);
+        }
+        IconKind::Save | IconKind::SaveAs => {
+            // フロッピー
+            painter.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(20.0, 20.0)), 1.0, s);
+            painter.rect_stroke(egui::Rect::from_min_size(p(-6.0, -10.0), egui::vec2(12.0, 8.0)), 0.0, thin);
+            painter.rect_stroke(egui::Rect::from_min_size(p(-7.0, 2.0), egui::vec2(14.0, 8.0)), 0.0, thin);
+            if kind == IconKind::SaveAs {
+                let pen = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 200, 90));
+                painter.line_segment([p(4.0, 12.0), p(12.0, 4.0)], pen);
+                painter.line_segment([p(12.0, 4.0), p(13.0, 1.0)], pen);
+            }
+        }
     }
 }
 
@@ -1451,6 +1648,14 @@ impl eframe::App for CadApp {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
             self.ortho_enabled = !self.ortho_enabled;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::S)) {
+            self.save_as();
+        } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
+            self.save_overwrite();
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::O)) {
+            self.open_file();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && ctx.memory(|m| m.focused().is_none()) {
             self.delete_selected();
@@ -1548,15 +1753,11 @@ impl eframe::App for CadApp {
                 ui.vertical(|ui| {
                     ui.set_min_height(82.0);
                     ui.horizontal(|ui| {
-                        if ui.add_sized([76.0, 26.0], egui::Button::new("保存")).clicked() { self.save_native(); }
-                        if ui.add_sized([76.0, 26.0], egui::Button::new("読込")).clicked() { self.load_native(); }
+                        if tool_button(ui, false, "開く", "Ctrl+O", IconKind::Open).clicked() { self.open_file(); }
+                        if tool_button(ui, false, "上書き保存", "Ctrl+S", IconKind::Save).clicked() { self.save_overwrite(); }
+                        if tool_button(ui, false, "名前を付けて", "Ctrl+Shift+S", IconKind::SaveAs).clicked() { self.save_as(); }
                     });
-                    ui.horizontal(|ui| {
-                        if ui.add_sized([76.0, 26.0], egui::Button::new("DXF書出")).clicked() { self.export_dxf(); }
-                        if ui.add_sized([76.0, 26.0], egui::Button::new("DXF読込")).clicked() { self.import_dxf(); }
-                    });
-                    ui.allocate_exact_size(egui::vec2(120.0, 16.0), egui::Sense::hover()).0;
-                    ui.add_sized([120.0, 16.0], egui::Label::new("ファイル"));
+                    ui.add_sized([210.0, 16.0], egui::Label::new("ファイル（既定DXF）"));
                 });
                 ui.separator();
                 // 画層（AutoCADの画層パネル相当を上に配置）
@@ -2247,7 +2448,7 @@ impl eframe::App for CadApp {
                 let b = self.to_screen(rect, p2);
                 match self.tool {
                     ToolMode::Line => {
-                        painter.line_segment([a, b], egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE));
+                        painter.line_segment([a, b], egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_BLUE));
                     }
                     ToolMode::XLine => {
                         let dx = p2.x - p1.x;
@@ -2257,12 +2458,12 @@ impl eframe::App for CadApp {
                         let uy = dy / len * 5000.0;
                         painter.line_segment(
                             [self.to_screen(rect, Vec2 { x: p1.x - ux, y: p1.y - uy }), self.to_screen(rect, Vec2 { x: p1.x + ux, y: p1.y + uy })],
-                            egui::Stroke::new(1.2, egui::Color32::LIGHT_BLUE),
+                            egui::Stroke::new(1.2_f32, egui::Color32::LIGHT_BLUE),
                         );
                     }
                     ToolMode::Circle => {
                         let r = (p2.x - p1.x).hypot(p2.y - p1.y) as f32 * self.zoom;
-                        painter.circle_stroke(a, r, egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE));
+                        painter.circle_stroke(a, r, egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_BLUE));
                     }
                     _ => {}
                 }
@@ -2363,7 +2564,7 @@ impl eframe::App for CadApp {
             }
             if let Some((tag, sp)) = self.active_snap {
                 let s = self.to_screen(rect, sp);
-                painter.rect_stroke(egui::Rect::from_center_size(s, egui::vec2(14.0, 14.0)), 2.0, egui::Stroke::new(2.0, egui::Color32::YELLOW));
+                painter.rect_stroke(egui::Rect::from_center_size(s, egui::vec2(14.0, 14.0)), 2.0, egui::Stroke::new(2.0_f32, egui::Color32::YELLOW));
                 painter.text(s + egui::vec2(10.0, -10.0), egui::Align2::LEFT_BOTTOM, tag, egui::FontId::proportional(11.0), egui::Color32::YELLOW);
             }
         });
@@ -2378,7 +2579,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.3（面取り・部品管理）",
+        "Manual-CAD v1.4（自動寸法・DXF保存）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
