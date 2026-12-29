@@ -4,9 +4,13 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v0.8 画面](docs/Manual-CAD-v0.8-ss.png)
+![Manual-CAD v0.9 画面](docs/Manual-CAD-v0.9-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v0.8.exe](Manual-CAD-v0.8.exe)
+ビルド済みEXE: [Manual-CAD-v0.9.exe](Manual-CAD-v0.9.exe)
+
+## v0.9
+
+- 部品は図面ごとではなくCAD本体のライブラリ（%APPDATA%\Manual-CAD\parts.json）に記録し、起動時に読み込んでどの図面でも呼び出せる。登録・削除・元に戻すで即保存。旧形式図面の部品は読込時にライブラリへ取り込む
 
 ## v0.8
 

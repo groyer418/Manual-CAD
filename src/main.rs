@@ -162,6 +162,34 @@ struct CadApp {
     next_id: usize,
 }
 
+/// 部品ライブラリは図面ではなくCAD本体側に記録する。
+/// 保存先: %APPDATA%\Manual-CAD\parts.json（取れなければexeと同じフォルダ）
+fn part_library_path() -> std::path::PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(appdata).join("Manual-CAD");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("parts.json");
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("manual-cad-parts.json");
+        }
+    }
+    std::path::PathBuf::from("manual-cad-parts.json")
+}
+
+fn load_part_library() -> Option<Vec<PartDef>> {
+    let text = std::fs::read_to_string(part_library_path()).ok()?;
+    serde_json::from_str::<Vec<PartDef>>(&text).ok()
+}
+
+fn save_part_library(parts: &[PartDef]) -> Result<std::path::PathBuf, String> {
+    let path = part_library_path();
+    let text = serde_json::to_string_pretty(parts).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 impl Default for CadApp {
     fn default() -> Self {
         let layers = vec![
@@ -180,7 +208,7 @@ impl Default for CadApp {
             Entity { id: "d1".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0 } },
             Entity { id: "d2".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 }, offset: -15.0 } },
         ];
-        let parts = vec![PartDef {
+        let default_parts = vec![PartDef {
             name: "M6穴マーク".into(),
             anchor: Vec2 { x: 0.0, y: 0.0 },
             entities: vec![
@@ -188,6 +216,10 @@ impl Default for CadApp {
                 Entity { id: "p_o".into(), layer: "OUTLINE".into(), color_override: Some([255, 200, 60]), linetype_override: None, locked: false, kind: EntityKind::Circle { center: Vec2 { x: 0.0, y: 0.0 }, radius: 6.0 } },
             ],
         }];
+        let parts = load_part_library().unwrap_or_else(|| {
+            let _ = save_part_library(&default_parts);
+            default_parts
+        });
         Self {
             entities,
             layers,
@@ -244,6 +276,7 @@ impl CadApp {
             if self.selected_part >= self.parts.len() {
                 self.selected_part = self.parts.len().saturating_sub(1);
             }
+            let _ = save_part_library(&self.parts);
             self.cmd_log.push("元に戻しました。".into());
         }
     }
@@ -257,6 +290,7 @@ impl CadApp {
             if self.selected_part >= self.parts.len() {
                 self.selected_part = self.parts.len().saturating_sub(1);
             }
+            let _ = save_part_library(&self.parts);
             self.cmd_log.push("やり直しました。".into());
         }
     }
@@ -454,6 +488,13 @@ impl CadApp {
         }
     }
 
+    fn persist_parts(&mut self) {
+        match save_part_library(&self.parts) {
+            Ok(path) => self.cmd_log.push(format!("部品ライブラリを本体へ記録しました: {}", path.display())),
+            Err(e) => self.cmd_log.push(format!("部品ライブラリの記録に失敗しました: {e}")),
+        }
+    }
+
     fn save_native(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Manual-CAD図面", &["json"])
@@ -466,7 +507,7 @@ impl CadApp {
             version: "0.6".into(),
             layers: self.layers.clone(),
             entities: self.entities.clone(),
-            parts: self.parts.clone(),
+            parts: Vec::new(), // 部品は図面ではなくCAD本体のライブラリに記録する
         };
         match serde_json::to_string_pretty(&data) {
             Ok(text) => match std::fs::write(&path, text) {
@@ -488,15 +529,27 @@ impl CadApp {
             Ok(text) => {
                 // 図面ファイル形式と、要素だけのJSON配列（AI出力）の両方を受ける
                 let parsed = serde_json::from_str::<DrawingFile>(&text).map(|d| (d.layers, d.entities, d.parts)).or_else(|_| {
-                    serde_json::from_str::<Vec<Entity>>(&text).map(|ents| (self.layers.clone(), ents, self.parts.clone()))
+                    serde_json::from_str::<Vec<Entity>>(&text).map(|ents| (self.layers.clone(), ents, Vec::new()))
                 });
                 match parsed {
                     Ok((layers, entities, parts)) => {
                         self.push_undo();
                         self.layers = layers;
                         self.entities = entities;
-                        self.parts = parts;
-                        self.selected_part = 0;
+                        // 旧形式の図面に入っていた部品は本体ライブラリへ取り込む
+                        let mut merged = 0;
+                        for part in parts {
+                            if !self.parts.iter().any(|p| p.name == part.name) {
+                                self.parts.push(part);
+                                merged += 1;
+                            }
+                        }
+                        if merged > 0 {
+                            self.persist_parts();
+                        }
+                        if self.selected_part >= self.parts.len() {
+                            self.selected_part = self.parts.len().saturating_sub(1);
+                        }
                         self.selected_ids.clear();
                         if let Some(first) = self.layers.first() {
                             self.active_layer = first.name.clone();
@@ -1047,7 +1100,7 @@ impl eframe::App for CadApp {
 
             ui.separator();
             ui.heading("部品（中心に吸着）");
-            ui.label("部品名をクリックで配置モード。Shift+クリックで複数選択できます。");
+            ui.label("部品はCAD本体に記録され、どの図面でも呼び出せます。部品名クリックで配置、Shift+クリックで複数選択。");
             let mut delete_part: Option<usize> = None;
             for (idx, part) in self.parts.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -1074,6 +1127,7 @@ impl eframe::App for CadApp {
                     self.tool = ToolMode::Select;
                 }
                 self.cmd_log.push(format!("部品「{}」を削除しました（Ctrl+Zで戻せます）。", removed.name));
+                self.persist_parts();
             }
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.part_name_input);
@@ -1098,10 +1152,12 @@ impl eframe::App for CadApp {
                             existing.anchor = anchor;
                             existing.entities = ents;
                             self.cmd_log.push(format!("部品「{name}」を上書き登録しました。"));
+                            self.persist_parts();
                         } else {
                             self.parts.push(PartDef { name: name.clone(), anchor, entities: ents });
                             self.selected_part = self.parts.len() - 1;
                             self.cmd_log.push(format!("部品「{name}」を登録しました。"));
+                            self.persist_parts();
                         }
                     }
                 }
@@ -1652,7 +1708,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v0.8（部品登録・削除／オフセット）",
+        "Manual-CAD v0.9（部品ライブラリ本体記録）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
