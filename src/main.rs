@@ -1391,9 +1391,8 @@ impl eframe::App for CadApp {
                 }
                 let groups: [(&str, &[(&str, &str, ToolMode, IconKind)]); 4] = [
                     ("直線系", &[("線分", "L", ToolMode::Line, IconKind::Line), ("構築線", "XL", ToolMode::XLine, IconKind::XLine), ("長方形", "REC", ToolMode::Rect, IconKind::Rect)]),
-                    ("円系", &[("円", "C", ToolMode::Circle, IconKind::Circle), ("フィレット", "F", ToolMode::Fillet, IconKind::Fillet)]),
+                    ("円系", &[("円", "C", ToolMode::Circle, IconKind::Circle)]),
                     ("編集系", &[
-                        ("オフセット", "O", ToolMode::Offset, IconKind::Offset),
                         ("トリム", "TR", ToolMode::Trim, IconKind::Trim),
                         ("線対称", "MI", ToolMode::Mirror, IconKind::Mirror),
                         ("点対称", "PS", ToolMode::PointSym, IconKind::PointSym),
@@ -1441,6 +1440,15 @@ impl eframe::App for CadApp {
                         self.activate_tool(tools[ti].2);
                         self.open_group = None;
                     }
+                }
+                ui.separator();
+                if tool_button(ui, self.tool == ToolMode::Offset, "オフセット", "O", IconKind::Offset).clicked() {
+                    self.activate_tool(ToolMode::Offset);
+                    self.open_group = None;
+                }
+                if tool_button(ui, self.tool == ToolMode::Fillet, "フィレット", "F", IconKind::Fillet).clicked() {
+                    self.activate_tool(ToolMode::Fillet);
+                    self.open_group = None;
                 }
                 ui.separator();
                 if tool_button(ui, self.osnap_enabled, "吸着", "F3", IconKind::Snap).clicked() {
@@ -2181,6 +2189,34 @@ impl eframe::App for CadApp {
                 }
             }
 
+            // 作図プレビュー: 1点目のあとマウスに追従して一時描画
+            if let (Some(a), Some(hw)) = (self.pending_point, hover_world) {
+                let preview = egui::Stroke::new(1.8_f32, egui::Color32::LIGHT_BLUE);
+                let sa = self.to_screen(rect, a);
+                let sb = self.to_screen(rect, hw);
+                match self.tool {
+                    ToolMode::Line | ToolMode::XLine | ToolMode::Mirror | ToolMode::Move | ToolMode::Copy => {
+                        painter.line_segment([sa, sb], preview);
+                        painter.circle_filled(sa, 3.0, egui::Color32::LIGHT_BLUE);
+                    }
+                    ToolMode::Rect => {
+                        let r = egui::Rect::from_two_pos(sa, sb);
+                        painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(120, 200, 255, 35));
+                        painter.rect_stroke(r, 0.0, preview);
+                        let w = (hw.x - a.x).abs();
+                        let h = (hw.y - a.y).abs();
+                        painter.text(sb + egui::vec2(10.0, -10.0), egui::Align2::LEFT_BOTTOM, format!("{w:.1} × {h:.1}"), egui::FontId::proportional(13.0), egui::Color32::LIGHT_BLUE);
+                    }
+                    ToolMode::Circle => {
+                        let radius = (hw.x - a.x).hypot(hw.y - a.y);
+                        painter.circle_stroke(sa, radius as f32 * self.zoom, preview);
+                        painter.line_segment([sa, sb], egui::Stroke::new(1.0_f32, egui::Color32::LIGHT_BLUE));
+                        painter.circle_filled(sa, 3.0, egui::Color32::LIGHT_BLUE);
+                        painter.text(sb + egui::vec2(10.0, -10.0), egui::Align2::LEFT_BOTTOM, format!("R{radius:.1}"), egui::FontId::proportional(13.0), egui::Color32::LIGHT_BLUE);
+                    }
+                    _ => {}
+                }
+            }
             if let (Some(start), Some(cur)) = (self.drag_select_start, pointer_pos) {
                 if self.tool == ToolMode::Select {
                     let sel = egui::Rect::from_two_pos(start, cur);
@@ -2207,7 +2243,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.1（リボンレイアウト）",
+        "Manual-CAD v1.2（作図プレビュー）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
