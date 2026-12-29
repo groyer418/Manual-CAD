@@ -4,9 +4,13 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v0.4.1 画面](docs/Manual-CAD-v0.4.1-ss.png)
+![Manual-CAD v0.5 画面](docs/Manual-CAD-v0.5-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v0.4.1.exe](Manual-CAD-v0.4.1.exe)
+ビルド済みEXE: [Manual-CAD-v0.5.exe](Manual-CAD-v0.5.exe)
+
+## v0.5
+
+- 寸法コマンド（DIM）: 始点→終点→寸法線の位置の3クリック。補助線・矢印・数値付き、寸法レイヤーへ入る
 
 ## v0.4.1
 

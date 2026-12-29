@@ -71,6 +71,7 @@ pub enum EntityKind {
     XLine { origin: Vec2, dir: Vec2 },
     Circle { center: Vec2, radius: f64 },
     Arc { center: Vec2, radius: f64, start_angle: f64, end_angle: f64 },
+    Dimension { start: Vec2, end: Vec2, offset: f64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +102,7 @@ enum ToolMode {
     Trim,
     Fillet,
     InsertPart,
+    Dimension,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +121,7 @@ struct CadApp {
     tool: ToolMode,
     pending_point: Option<Vec2>,
     fillet_first: Option<String>,
+    dim_points: Vec<Vec2>,
     offset_dist: f64,
     fillet_radius: f64,
     osnap_enabled: bool,
@@ -153,6 +156,8 @@ impl Default for CadApp {
             Entity { id: "e4".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 0.0 } } },
             Entity { id: "c1".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 1.0, y: 0.0 } } },
             Entity { id: "c2".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 0.0, y: 1.0 } } },
+            Entity { id: "d1".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0 } },
+            Entity { id: "d2".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 }, offset: -15.0 } },
         ];
         let parts = vec![PartDef {
             name: "M6穴マーク".into(),
@@ -172,6 +177,7 @@ impl Default for CadApp {
             tool: ToolMode::Select,
             pending_point: None,
             fillet_first: None,
+            dim_points: Vec::new(),
             offset_dist: 10.0,
             fillet_radius: 5.0,
             osnap_enabled: true,
@@ -179,7 +185,7 @@ impl Default for CadApp {
             active_snap: None,
             command_input: String::new(),
             cmd_log: vec![
-                "コマンド: L 線分 / XL 構築線 / C 円 / O 距離 オフセット / TR トリム / F 半径 フィレット / I 部品配置".into(),
+                "コマンド: L 線分 / XL 構築線 / C 円 / O 距離 オフセット / TR トリム / F 半径 フィレット / I 部品配置 / DIM 寸法".into(),
                 "F3 吸着 / F8 直交 / Ctrl+Z 元に戻す / Ctrl+Y やり直し / Shift+左ドラッグで図面移動".into(),
             ],
             cmd_history: Vec::new(),
@@ -270,6 +276,10 @@ impl CadApp {
                 }
                 EntityKind::XLine { origin, .. } => {
                     check("端点", *origin);
+                }
+                EntityKind::Dimension { start, end, .. } => {
+                    check("端点", *start);
+                    check("端点", *end);
                 }
             }
         }
@@ -415,6 +425,12 @@ impl CadApp {
             "C" => { self.tool = ToolMode::Circle; self.pending_point = None; }
             "TR" => { self.tool = ToolMode::Trim; self.pending_point = None; }
             "I" => { self.tool = ToolMode::InsertPart; self.pending_point = None; }
+            "DIM" | "D" => {
+                self.tool = ToolMode::Dimension;
+                self.pending_point = None;
+                self.dim_points.clear();
+                self.cmd_log.push("寸法: 始点→終点→寸法線の位置の順にクリックしてください。".into());
+            }
             "F" => {
                 if let Some(r) = parts.get(1).and_then(|s| s.parse::<f64>().ok()) {
                     self.fillet_radius = r;
@@ -454,6 +470,18 @@ impl CadApp {
             rect.top() + self.pan.y - (p.y as f32) * self.zoom,
         )
     }
+}
+
+fn dimension_line_points(start: Vec2, end: Vec2, offset: f64) -> (Vec2, Vec2) {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = dx.hypot(dy).max(1e-9);
+    let nx = -dy / len * offset;
+    let ny = dx / len * offset;
+    (
+        Vec2 { x: start.x + nx, y: start.y + ny },
+        Vec2 { x: end.x + nx, y: end.y + ny },
+    )
 }
 
 fn line_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Option<Vec2> {
@@ -561,6 +589,7 @@ enum IconKind {
     Trim,
     Fillet,
     Insert,
+    Dimension,
     Undo,
     Redo,
     Snap,
@@ -628,6 +657,15 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: e
             painter.circle_stroke(p(-3.0, 2.0), 4.0, thin);
             painter.line_segment([p(8.0, -10.0), p(8.0, -2.0)], s);
             painter.line_segment([p(4.0, -6.0), p(12.0, -6.0)], s);
+        }
+        IconKind::Dimension => {
+            painter.line_segment([p(-12.0, -8.0), p(-12.0, 8.0)], thin);
+            painter.line_segment([p(12.0, -8.0), p(12.0, 8.0)], thin);
+            painter.line_segment([p(-12.0, 0.0), p(12.0, 0.0)], s);
+            painter.line_segment([p(-12.0, 0.0), p(-6.0, -3.0)], s);
+            painter.line_segment([p(-12.0, 0.0), p(-6.0, 3.0)], s);
+            painter.line_segment([p(12.0, 0.0), p(6.0, -3.0)], s);
+            painter.line_segment([p(12.0, 0.0), p(6.0, 3.0)], s);
         }
         IconKind::Undo | IconKind::Redo => {
             let flip = if kind == IconKind::Undo { -1.0 } else { 1.0 };
@@ -743,6 +781,7 @@ impl eframe::App for CadApp {
             self.tool = ToolMode::Select;
             self.pending_point = None;
             self.fillet_first = None;
+            self.dim_points.clear();
         }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
@@ -756,11 +795,13 @@ impl eframe::App for CadApp {
                     ("トリム", "TR", ToolMode::Trim, IconKind::Trim),
                     ("フィレット", "F", ToolMode::Fillet, IconKind::Fillet),
                     ("部品配置", "I", ToolMode::InsertPart, IconKind::Insert),
+                    ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension),
                 ] {
                     if tool_button(ui, self.tool == mode, label, key, icon).clicked() {
                         self.tool = mode;
                         self.pending_point = None;
                         self.fillet_first = None;
+                        self.dim_points.clear();
                     }
                 }
                 ui.separator();
@@ -831,6 +872,7 @@ impl eframe::App for CadApp {
                         EntityKind::Line { start, .. } => start,
                         EntityKind::XLine { origin, .. } => origin,
                         EntityKind::Arc { center, .. } => center,
+                        EntityKind::Dimension { start, .. } => start,
                     }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
                     let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
                     self.parts.push(PartDef { name: self.part_name_input.clone(), anchor, entities: ents });
@@ -979,6 +1021,7 @@ impl eframe::App for CadApp {
             if response.clicked_by(egui::PointerButton::Secondary) {
                 self.pending_point = None;
                 self.fillet_first = None;
+                self.dim_points.clear();
                 self.tool = ToolMode::Select;
             }
 
@@ -989,6 +1032,10 @@ impl eframe::App for CadApp {
                             let hit = self.entities.iter().find(|e| match &e.kind {
                                 EntityKind::Line { start, end } => dist_to_segment(pt, *start, *end) <= snap_tol,
                                 EntityKind::Circle { center, radius } => ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol,
+                                EntityKind::Dimension { start, end, offset } => {
+                                    let (a, b) = dimension_line_points(*start, *end, *offset);
+                                    dist_to_segment(pt, a, b) <= snap_tol
+                                }
                                 _ => false,
                             }).map(|e| e.id.clone());
                             self.selected_ids = hit.into_iter().collect();
@@ -1066,6 +1113,34 @@ impl eframe::App for CadApp {
                                 }
                             }
                         }
+                        ToolMode::Dimension => {
+                            self.dim_points.push(pt);
+                            if self.dim_points.len() == 3 {
+                                let (start, end, place) = (self.dim_points[0], self.dim_points[1], self.dim_points[2]);
+                                let dx = end.x - start.x;
+                                let dy = end.y - start.y;
+                                let len = dx.hypot(dy);
+                                if len > 1e-6 {
+                                    // 寸法線までの符号付き垂直距離
+                                    let mut offset = (-dy * (place.x - start.x) + dx * (place.y - start.y)) / len;
+                                    if offset.abs() < 3.0 {
+                                        offset = if offset < 0.0 { -15.0 } else { 15.0 };
+                                    }
+                                    self.push_undo();
+                                    let id = self.next_entity_id();
+                                    self.entities.push(Entity {
+                                        id,
+                                        layer: "DIM".into(),
+                                        color_override: None,
+                                        linetype_override: None,
+                                        locked: false,
+                                        kind: EntityKind::Dimension { start, end, offset },
+                                    });
+                                    self.cmd_log.push(format!("寸法 {:.1} を追加しました。", len));
+                                }
+                                self.dim_points.clear();
+                            }
+                        }
                         ToolMode::InsertPart => {
                             if let Some(part) = self.parts.get(self.selected_part).cloned() {
                                 self.push_undo();
@@ -1079,6 +1154,11 @@ impl eframe::App for CadApp {
                                         EntityKind::Line { start, end } => EntityKind::Line {
                                             start: Vec2 { x: start.x - part.anchor.x + pt.x, y: start.y - part.anchor.y + pt.y },
                                             end: Vec2 { x: end.x - part.anchor.x + pt.x, y: end.y - part.anchor.y + pt.y },
+                                        },
+                                        EntityKind::Dimension { start, end, offset } => EntityKind::Dimension {
+                                            start: Vec2 { x: start.x - part.anchor.x + pt.x, y: start.y - part.anchor.y + pt.y },
+                                            end: Vec2 { x: end.x - part.anchor.x + pt.x, y: end.y - part.anchor.y + pt.y },
+                                            offset,
                                         },
                                         other => other,
                                     };
@@ -1139,6 +1219,44 @@ impl eframe::App for CadApp {
                         }
                         draw_pattern_polyline(&painter, &pts, linetype, stroke);
                     }
+                    EntityKind::Dimension { start, end, offset } => {
+                        let (da, db) = dimension_line_points(*start, *end, *offset);
+                        let a = self.to_screen(rect, da);
+                        let b = self.to_screen(rect, db);
+                        let sa = self.to_screen(rect, *start);
+                        let sb = self.to_screen(rect, *end);
+                        let thin = egui::Stroke::new(1.0_f32, color);
+                        // 補助線（少しだけ寸法線の外へ伸ばす）
+                        let ext = |from: egui::Pos2, to: egui::Pos2| {
+                            let d = to - from;
+                            let l = d.length().max(1.0);
+                            to + d / l * 6.0
+                        };
+                        painter.line_segment([sa, ext(sa, a)], thin);
+                        painter.line_segment([sb, ext(sb, b)], thin);
+                        draw_pattern_polyline(&painter, &[a, b], linetype, stroke);
+                        // 矢印（両端、補助線へ向く）
+                        let dir = (b - a) / (b - a).length().max(1.0);
+                        let perp = egui::vec2(-dir.y, dir.x);
+                        for (tip, inward) in [(a, dir), (b, -dir)] {
+                            let base = tip + inward * 11.0;
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![tip, base + perp * 3.2, base - perp * 3.2],
+                                color,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                        let dist = (end.x - start.x).hypot(end.y - start.y);
+                        let mid = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                        let text_pos = mid - perp * 9.0;
+                        painter.text(
+                            text_pos,
+                            egui::Align2::CENTER_CENTER,
+                            format!("{dist:.1}"),
+                            egui::FontId::proportional(13.0),
+                            color,
+                        );
+                    }
                 }
             }
 
@@ -1168,6 +1286,27 @@ impl eframe::App for CadApp {
                 }
             }
 
+            if self.tool == ToolMode::Dimension && !self.dim_points.is_empty() {
+                for dp in &self.dim_points {
+                    let sp = self.to_screen(rect, *dp);
+                    painter.circle_filled(sp, 3.5, egui::Color32::YELLOW);
+                }
+                if self.dim_points.len() == 2 {
+                    if let Some(hw) = hover_world {
+                        let (start, end) = (self.dim_points[0], self.dim_points[1]);
+                        let dx = end.x - start.x;
+                        let dy = end.y - start.y;
+                        let len = dx.hypot(dy).max(1e-9);
+                        let offset = (-dy * (hw.x - start.x) + dx * (hw.y - start.y)) / len;
+                        let (da, db) = dimension_line_points(start, end, offset);
+                        painter.line_segment(
+                            [self.to_screen(rect, da), self.to_screen(rect, db)],
+                            egui::Stroke::new(1.2_f32, egui::Color32::LIGHT_BLUE),
+                        );
+                    }
+                }
+            }
+
             if let Some((tag, sp)) = self.active_snap {
                 let s = self.to_screen(rect, sp);
                 painter.rect_stroke(egui::Rect::from_center_size(s, egui::vec2(14.0, 14.0)), 2.0, egui::Stroke::new(2.0, egui::Color32::YELLOW));
@@ -1185,7 +1324,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v0.4.1（線種・日本語アイコン・部品配置）",
+        "Manual-CAD v0.5（寸法・線種・日本語アイコン）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
