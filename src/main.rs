@@ -111,6 +111,7 @@ enum ToolMode {
     Offset,
     Trim,
     Fillet,
+    Chamfer,
     InsertPart,
     Dimension,
     Mirror,
@@ -153,7 +154,7 @@ struct CadApp {
     offset_target: Option<String>,
     focus_command: bool,
     drag_select_start: Option<egui::Pos2>,
-    group_choice: [usize; 4],
+    group_choice: [usize; 5],
     open_group: Option<usize>,
     array_cols: usize,
     array_rows: usize,
@@ -161,7 +162,9 @@ struct CadApp {
     array_dy: f64,
     array_count: usize,
     canvas_rect: egui::Rect,
+    show_parts_window: bool,
     fillet_radius: f64,
+    chamfer_dist: f64,
     osnap_enabled: bool,
     ortho_enabled: bool,
     active_snap: Option<(&'static str, Vec2)>,
@@ -253,7 +256,7 @@ impl Default for CadApp {
             offset_target: None,
             focus_command: false,
             drag_select_start: None,
-            group_choice: [0, 0, 0, 0],
+            group_choice: [0, 0, 0, 0, 0],
             open_group: None,
             array_cols: 3,
             array_rows: 2,
@@ -261,14 +264,16 @@ impl Default for CadApp {
             array_dy: 30.0,
             array_count: 6,
             canvas_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
+            show_parts_window: false,
             fillet_radius: 5.0,
+            chamfer_dist: 5.0,
             osnap_enabled: true,
             ortho_enabled: false,
             active_snap: None,
             command_input: String::new(),
             cmd_log: vec![
                 "コマンド: L 線分 / XL 構築線 / C 円 / O 距離 オフセット / TR トリム / F 半径 フィレット / I 部品配置 / DIM 寸法".into(),
-                "F3 吸着 / F8 直交 / Ctrl+Z 元に戻す / Ctrl+Y やり直し / Shift+左ドラッグで図面移動".into(),
+                "F3 吸着 / F8 直交 / Ctrl+Z 元に戻す / Ctrl+Y やり直し / Ctrl+左ドラッグで図面移動".into(),
             ],
             cmd_history: Vec::new(),
             history_idx: None,
@@ -512,6 +517,57 @@ impl CadApp {
                 self.cmd_log.push(format!("フィレット R={radius:.1} を追加しました。"));
             }
         }
+    }
+
+    fn do_chamfer_two(&mut self, id1: &str, id2: &str, dist: f64) {
+        let (Some(i1), Some(i2)) = (
+            self.entities.iter().position(|e| e.id == id1),
+            self.entities.iter().position(|e| e.id == id2),
+        ) else { return; };
+        if i1 == i2 || self.entities[i1].locked || self.entities[i2].locked { return; }
+        let (EntityKind::Line { start: a1, end: a2 }, EntityKind::Line { start: b1, end: b2 }) =
+            (self.entities[i1].kind.clone(), self.entities[i2].kind.clone())
+        else {
+            self.cmd_log.push("面取りは現在、2本の線分だけに対応しています。".into());
+            return;
+        };
+        let Some(inter) = line_intersect(a1, a2, b1, b2) else {
+            self.cmd_log.push("2本の線分が交わっていないため面取りできません。".into());
+            return;
+        };
+        if dist <= 0.0 { return; }
+        // 交点から遠い側の端点方向へ dist だけ戻った点が面取り位置
+        let far = |p: Vec2, q: Vec2| -> (Vec2, Vec2) {
+            let dp = (p.x - inter.x).hypot(p.y - inter.y);
+            let dq = (q.x - inter.x).hypot(q.y - inter.y);
+            if dp >= dq { (p, q) } else { (q, p) }
+        };
+        let (a_far, a_near) = far(a1, a2);
+        let (b_far, b_near) = far(b1, b2);
+        let unit = |to: Vec2| -> Option<Vec2> {
+            let dx = to.x - inter.x; let dy = to.y - inter.y;
+            let l = dx.hypot(dy);
+            if l <= dist { None } else { Some(Vec2 { x: dx / l, y: dy / l }) }
+        };
+        let (Some(ua), Some(ub)) = (unit(a_far), unit(b_far)) else {
+            self.cmd_log.push("面取り距離が線分の長さ以上です。".into());
+            return;
+        };
+        let pa = Vec2 { x: inter.x + ua.x * dist, y: inter.y + ua.y * dist };
+        let pb = Vec2 { x: inter.x + ub.x * dist, y: inter.y + ub.y * dist };
+        self.push_undo();
+        self.entities[i1].kind = EntityKind::Line { start: a_far, end: pa };
+        self.entities[i2].kind = EntityKind::Line { start: b_far, end: pb };
+        let _ = (a_near, b_near);
+        let id = self.next_entity_id();
+        self.entities.push(Entity {
+            id,
+            layer: self.active_layer.clone(),
+            color_override: None, linetype_override: None,
+            locked: false,
+            kind: EntityKind::Line { start: pa, end: pb },
+        });
+        self.cmd_log.push(format!("面取り C={dist:.1} を追加しました。"));
     }
 
     fn persist_parts(&mut self) {
@@ -935,6 +991,14 @@ impl CadApp {
                 self.tool = ToolMode::Fillet;
                 self.fillet_first = None;
             }
+            "CHA" | "CHAMFER" => {
+                if let Some(d) = parts.get(1).and_then(|s| s.parse::<f64>().ok()) {
+                    self.chamfer_dist = d;
+                }
+                self.tool = ToolMode::Chamfer;
+                self.fillet_first = None;
+                self.cmd_log.push("面取り: 1本目→2本目の線分をクリックしてください。".into());
+            }
             "O" | "OFFSET" => {
                 let d = parts.get(1).and_then(|s| s.parse::<f64>().ok());
                 self.start_offset(d);
@@ -1107,6 +1171,7 @@ enum IconKind {
     Offset,
     Trim,
     Fillet,
+    Chamfer,
     Insert,
     Dimension,
     Mirror,
@@ -1208,6 +1273,11 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: e
                 pts.push(egui::pos2(c.x + 1.0 + a.cos() * 12.0, c.y + 2.0 + a.sin() * 12.0));
             }
             painter.add(egui::Shape::line(pts, s));
+        }
+        IconKind::Chamfer => {
+            painter.line_segment([p(-11.0, 10.0), p(-11.0, -1.0)], s);
+            painter.line_segment([p(-11.0, -1.0), p(-2.0, -10.0)], s);
+            painter.line_segment([p(-2.0, -10.0), p(11.0, -10.0)], s);
         }
         IconKind::Insert => {
             painter.rect_stroke(egui::Rect::from_center_size(p(-3.0, 2.0), egui::vec2(16.0, 16.0)), 2.0, s);
@@ -1361,6 +1431,15 @@ fn install_japanese_font(ctx: &egui::Context) {
 
 impl eframe::App for CadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 文字ずれ対策: フォント実測に依存しない固定寸法を全体へ適用する
+        ctx.style_mut(|style| {
+            style.spacing.interact_size.y = 26.0;
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+            style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+            style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+        });
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
             self.undo();
         }
@@ -1389,7 +1468,7 @@ impl eframe::App for CadApp {
                     self.activate_tool(ToolMode::Select);
                     self.open_group = None;
                 }
-                let groups: [(&str, &[(&str, &str, ToolMode, IconKind)]); 4] = [
+                let groups: [(&str, &[(&str, &str, ToolMode, IconKind)]); 5] = [
                     ("直線系", &[("線分", "L", ToolMode::Line, IconKind::Line), ("構築線", "XL", ToolMode::XLine, IconKind::XLine), ("長方形", "REC", ToolMode::Rect, IconKind::Rect)]),
                     ("円系", &[("円", "C", ToolMode::Circle, IconKind::Circle)]),
                     ("編集系", &[
@@ -1403,6 +1482,7 @@ impl eframe::App for CadApp {
                         ("尺度", "SC", ToolMode::Scale, IconKind::Scale),
                     ]),
                     ("配置系", &[("部品配置", "I", ToolMode::InsertPart, IconKind::Insert), ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension)]),
+                    ("角部系", &[("フィレット", "F", ToolMode::Fillet, IconKind::Fillet), ("面取り", "CHA", ToolMode::Chamfer, IconKind::Chamfer)]),
                 ];
                 let mut menu_anchor: Option<(usize, egui::Rect)> = None;
                 for (gi, (_gname, tools)) in groups.iter().enumerate() {
@@ -1446,10 +1526,6 @@ impl eframe::App for CadApp {
                     self.activate_tool(ToolMode::Offset);
                     self.open_group = None;
                 }
-                if tool_button(ui, self.tool == ToolMode::Fillet, "フィレット", "F", IconKind::Fillet).clicked() {
-                    self.activate_tool(ToolMode::Fillet);
-                    self.open_group = None;
-                }
                 ui.separator();
                 if tool_button(ui, self.osnap_enabled, "吸着", "F3", IconKind::Snap).clicked() {
                     self.osnap_enabled = !self.osnap_enabled;
@@ -1466,22 +1542,26 @@ impl eframe::App for CadApp {
                 }
             });
             ui.separator();
+            egui::ScrollArea::horizontal().max_height(96.0).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 // ファイル
                 ui.vertical(|ui| {
+                    ui.set_min_height(82.0);
                     ui.horizontal(|ui| {
-                        if ui.button("保存").clicked() { self.save_native(); }
-                        if ui.button("読込").clicked() { self.load_native(); }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("保存")).clicked() { self.save_native(); }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("読込")).clicked() { self.load_native(); }
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("DXF書出").clicked() { self.export_dxf(); }
-                        if ui.button("DXF読込").clicked() { self.import_dxf(); }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("DXF書出")).clicked() { self.export_dxf(); }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("DXF読込")).clicked() { self.import_dxf(); }
                     });
-                    ui.label("ファイル");
+                    ui.allocate_exact_size(egui::vec2(120.0, 16.0), egui::Sense::hover()).0;
+                    ui.add_sized([120.0, 16.0], egui::Label::new("ファイル"));
                 });
                 ui.separator();
                 // 画層（AutoCADの画層パネル相当を上に配置）
                 ui.vertical(|ui| {
+                    ui.set_min_height(82.0);
                     ui.horizontal(|ui| {
                         let active_name = self.active_layer.clone();
                         egui::ComboBox::from_id_salt("active_layer")
@@ -1513,7 +1593,7 @@ impl eframe::App for CadApp {
                         }
                         ui.add(egui::TextEdit::singleline(&mut self.new_layer_name).desired_width(70.0));
                         ui.color_edit_button_srgb(&mut self.new_layer_rgb);
-                        if ui.button("画層追加").clicked() && !self.new_layer_name.trim().is_empty() {
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("画層追加")).clicked() && !self.new_layer_name.trim().is_empty() {
                             let name = self.new_layer_name.trim().to_uppercase();
                             if !self.layers.iter().any(|l| l.name == name) {
                                 self.layers.push(LayerDef { name: name.clone(), color: self.new_layer_rgb, visible: true, locked: false, linetype: LineType::Solid });
@@ -1521,90 +1601,140 @@ impl eframe::App for CadApp {
                             }
                         }
                     });
-                    ui.label("画層");
+                    ui.add_sized([200.0, 16.0], egui::Label::new("画層"));
                 });
                 ui.separator();
                 // ブロック（部品）
                 ui.vertical(|ui| {
+                    ui.set_min_height(82.0);
                     ui.horizontal(|ui| {
                         let current = self.parts.get(self.selected_part).map(|p| p.name.clone()).unwrap_or_else(|| "（なし）".into());
                         egui::ComboBox::from_id_salt("part_select")
                             .selected_text(current)
                             .width(130.0)
                             .show_ui(ui, |ui| {
-                                for (idx, part) in self.parts.iter().enumerate() {
-                                    if ui.selectable_label(self.selected_part == idx, &part.name).clicked() {
+                                let parts_snapshot: Vec<(String, usize)> = self.parts.iter().map(|p| (p.name.clone(), p.entities.len())).collect();
+                    for (idx, (part_name, part_count)) in parts_snapshot.into_iter().enumerate() {
+                                    if ui.selectable_label(self.selected_part == idx, &part_name).clicked() {
                                         self.selected_part = idx;
                                     }
                                 }
                             });
-                        if ui.button("配置").clicked() { self.activate_tool(ToolMode::InsertPart); }
-                        if ui.button("削除").clicked() && !self.parts.is_empty() {
-                            self.push_undo();
-                            let removed = self.parts.remove(self.selected_part.min(self.parts.len() - 1));
-                            if self.selected_part >= self.parts.len() {
-                                self.selected_part = self.parts.len().saturating_sub(1);
-                            }
-                            self.cmd_log.push(format!("部品「{}」を削除しました。", removed.name));
-                            self.persist_parts();
-                        }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("配置")).clicked() { self.activate_tool(ToolMode::InsertPart); }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("部品管理")).clicked() { self.show_parts_window = true; }
                     });
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.part_name_input).desired_width(90.0));
-                        if ui.button("選択を部品登録").clicked() {
-                            if self.selected_ids.is_empty() {
-                                self.cmd_log.push("部品登録する要素を先に選択してください。".into());
-                            } else if self.part_name_input.trim().is_empty() {
-                                self.cmd_log.push("部品名を入力してください。".into());
-                            } else {
-                                let name = self.part_name_input.trim().to_string();
-                                let anchor = self.entities.iter().find(|e| self.selected_ids.contains(&e.id)).map(|e| match e.kind {
-                                    EntityKind::Circle { center, .. } => center,
-                                    EntityKind::Line { start, .. } => start,
-                                    EntityKind::XLine { origin, .. } => origin,
-                                    EntityKind::Arc { center, .. } => center,
-                                    EntityKind::Dimension { start, .. } => start,
-                                }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
-                                let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
-                                self.push_undo();
-                                if let Some(existing) = self.parts.iter_mut().find(|part| part.name == name) {
-                                    existing.anchor = anchor;
-                                    existing.entities = ents;
-                                } else {
-                                    self.parts.push(PartDef { name: name.clone(), anchor, entities: ents });
-                                    self.selected_part = self.parts.len() - 1;
-                                }
-                                self.cmd_log.push(format!("部品「{name}」を本体へ登録しました。"));
-                                self.persist_parts();
-                            }
-                        }
-                    });
-                    ui.label("ブロック（部品）");
+                    ui.add_sized([200.0, 16.0], egui::Label::new("ブロック（部品）"));
                 });
                 ui.separator();
                 // プロパティ・配列
                 ui.vertical(|ui| {
+                    ui.set_min_height(82.0);
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.offset_dist).prefix("オフセット: ").speed(0.5));
-                        ui.add(egui::DragValue::new(&mut self.fillet_radius).prefix("フィレットR: ").speed(0.5));
-                        if ui.button("全体表示 ZE").clicked() {
+                        ui.add_sized([104.0, 26.0], egui::DragValue::new(&mut self.offset_dist).prefix("オフセット: ").speed(0.5));
+                        ui.add_sized([104.0, 26.0], egui::DragValue::new(&mut self.fillet_radius).prefix("フィレットR: ").speed(0.5));
+                        ui.add_sized([92.0, 26.0], egui::DragValue::new(&mut self.chamfer_dist).prefix("面取りC: ").speed(0.5));
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("全体表示 ZE")).clicked() {
                             let r = self.canvas_rect;
                             self.zoom_extents(r);
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.array_cols).prefix("列: ").range(1..=50));
-                        ui.add(egui::DragValue::new(&mut self.array_rows).prefix("行: ").range(1..=50));
-                        ui.add(egui::DragValue::new(&mut self.array_dx).prefix("横: ").speed(1.0));
-                        ui.add(egui::DragValue::new(&mut self.array_dy).prefix("縦: ").speed(1.0));
-                        if ui.button("矩形配列 AR").clicked() { self.execute_rect_array(); }
-                        ui.add(egui::DragValue::new(&mut self.array_count).prefix("円形個数: ").range(2..=100));
+                        ui.add_sized([76.0, 26.0], egui::DragValue::new(&mut self.array_cols).prefix("列: ").range(1..=50));
+                        ui.add_sized([76.0, 26.0], egui::DragValue::new(&mut self.array_rows).prefix("行: ").range(1..=50));
+                        ui.add_sized([118.0, 26.0], egui::DragValue::new(&mut self.array_dx).prefix("横: ").speed(1.0));
+                        ui.add_sized([118.0, 26.0], egui::DragValue::new(&mut self.array_dy).prefix("縦: ").speed(1.0));
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("矩形配列 AR")).clicked() { self.execute_rect_array(); }
+                        ui.add_sized([76.0, 26.0], egui::DragValue::new(&mut self.array_count).prefix("円形個数: ").range(2..=100));
                     });
-                    ui.label(format!("プロパティ（選択中 {}件）", self.selected_ids.len()));
+                    ui.add_sized([240.0, 16.0], egui::Label::new(format!("プロパティ（選択中 {}件）", self.selected_ids.len())));
                 });
             });
 
         });
+
+            });
+        if self.show_parts_window {
+            let mut open = true;
+            let mut delete_idx: Option<usize> = None;
+            let mut register = false;
+            egui::Window::new("部品管理（本体ライブラリ）")
+                .open(&mut open)
+                .default_size([420.0, 360.0])
+                .show(ctx, |ui| {
+                    ui.label("部品はCAD本体に記録され、どの図面でも呼び出せます。");
+                    ui.separator();
+                    ui.heading("登録済み部品");
+                    if self.parts.is_empty() {
+                        ui.label("登録部品はありません。");
+                    }
+                    let parts_snapshot: Vec<(String, usize)> = self.parts.iter().map(|p| (p.name.clone(), p.entities.len())).collect();
+                    for (idx, (part_name, part_count)) in parts_snapshot.into_iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(self.selected_part == idx, &part_name).clicked() {
+                                self.selected_part = idx;
+                            }
+                            ui.label(format!("{part_count}件"));
+                            if ui.button("配置").clicked() {
+                                self.selected_part = idx;
+                                self.activate_tool(ToolMode::InsertPart);
+                            }
+                            if ui.button("削除").clicked() {
+                                delete_idx = Some(idx);
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.heading("部品の追加");
+                    ui.label(format!("選択中の要素: {}件（Shift+クリックやドラッグで複数選択）", self.selected_ids.len()));
+                    ui.horizontal(|ui| {
+                        ui.label("部品名:");
+                        ui.add(egui::TextEdit::singleline(&mut self.part_name_input).desired_width(180.0));
+                        if ui.button("選択を部品として追加").clicked() {
+                            register = true;
+                        }
+                    });
+                    ui.label("同名の部品がある場合は上書きします。");
+                });
+            if !open {
+                self.show_parts_window = false;
+            }
+            if let Some(idx) = delete_idx {
+                self.push_undo();
+                let removed = self.parts.remove(idx);
+                if self.selected_part >= self.parts.len() {
+                    self.selected_part = self.parts.len().saturating_sub(1);
+                }
+                self.cmd_log.push(format!("部品「{}」を削除しました。", removed.name));
+                self.persist_parts();
+            }
+            if register {
+                if self.selected_ids.is_empty() {
+                    self.cmd_log.push("部品登録する要素を先に選択してください。".into());
+                } else if self.part_name_input.trim().is_empty() {
+                    self.cmd_log.push("部品名を入力してください。".into());
+                } else {
+                    let name = self.part_name_input.trim().to_string();
+                    let anchor = self.entities.iter().find(|e| self.selected_ids.contains(&e.id)).map(|e| match e.kind {
+                        EntityKind::Circle { center, .. } => center,
+                        EntityKind::Line { start, .. } => start,
+                        EntityKind::XLine { origin, .. } => origin,
+                        EntityKind::Arc { center, .. } => center,
+                        EntityKind::Dimension { start, .. } => start,
+                    }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
+                    let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+                    self.push_undo();
+                    if let Some(existing) = self.parts.iter_mut().find(|part| part.name == name) {
+                        existing.anchor = anchor;
+                        existing.entities = ents;
+                    } else {
+                        self.parts.push(PartDef { name: name.clone(), anchor, entities: ents });
+                        self.selected_part = self.parts.len() - 1;
+                    }
+                    self.cmd_log.push(format!("部品「{name}」を本体へ登録しました。"));
+                    self.persist_parts();
+                }
+            }
+        }
 
         egui::TopBottomPanel::bottom("cmd_panel").exact_height(112.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height(62.0).stick_to_bottom(true).show(ui, |ui| {
@@ -1664,15 +1794,16 @@ impl eframe::App for CadApp {
             let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
             self.canvas_rect = rect;
             let shift_down = ui.input(|i| i.modifiers.shift);
+            let ctrl_down = ui.input(|i| i.modifiers.ctrl);
             if response.dragged_by(egui::PointerButton::Middle)
-                || (shift_down && response.dragged_by(egui::PointerButton::Primary))
+                || (ctrl_down && response.dragged_by(egui::PointerButton::Primary))
             {
                 self.pan += response.drag_delta();
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if shift_down && response.hovered() {
+            } else if ctrl_down && response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
-            if self.tool == ToolMode::Select && !shift_down {
+            if self.tool == ToolMode::Select && !ctrl_down {
                 if response.drag_started_by(egui::PointerButton::Primary) {
                     self.drag_select_start = response.interact_pointer_pos();
                 }
@@ -1723,7 +1854,7 @@ impl eframe::App for CadApp {
                 self.tool = ToolMode::Select;
             }
 
-            if response.clicked_by(egui::PointerButton::Primary) && (!shift_down || self.tool == ToolMode::Select) {
+            if response.clicked_by(egui::PointerButton::Primary) && !ctrl_down {
                 if let Some(pt) = hover_world {
                     match self.tool {
                         ToolMode::Select => {
@@ -1852,7 +1983,7 @@ impl eframe::App for CadApp {
                                 self.cmd_log.push("線分をトリムしました。".into());
                             }
                         }
-                        ToolMode::Fillet => {
+                        ToolMode::Fillet | ToolMode::Chamfer => {
                             let hit = self.entities.iter().find(|e| matches!(e.kind, EntityKind::Line { .. })).and_then(|_| {
                                 self.entities.iter().find(|e| match &e.kind {
                                     EntityKind::Line { start, end } => dist_to_segment(pt, *start, *end) <= snap_tol,
@@ -1861,7 +1992,11 @@ impl eframe::App for CadApp {
                             });
                             if let Some(id) = hit {
                                 if let Some(first) = self.fillet_first.clone() {
-                                    self.do_fillet_two(&first, &id, self.fillet_radius);
+                                    if self.tool == ToolMode::Chamfer {
+                                        self.do_chamfer_two(&first, &id, self.chamfer_dist);
+                                    } else {
+                                        self.do_fillet_two(&first, &id, self.fillet_radius);
+                                    }
                                     self.fillet_first = None;
                                 } else {
                                     self.fillet_first = Some(id);
@@ -2243,7 +2378,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.2（作図プレビュー）",
+        "Manual-CAD v1.3（面取り・部品管理）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
