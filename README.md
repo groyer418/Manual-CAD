@@ -4,7 +4,12 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![CAD-RS v0.3 画面](docs/cad_rs-v0.3-ss.png)
+![CAD-RS v0.3.1 画面](docs/cad_rs-v0.3.1-ss.png)
+
+## v0.3.1 の機能
+
+- Shift+左ドラッグで図面移動
+- 下部コマンド欄の配置ずれ修正
 
 ## v0.3 の機能
 

@@ -125,7 +125,10 @@ impl Default for CadApp {
             ortho_enabled: false,
             active_snap: None,
             command_input: String::new(),
-            cmd_log: vec!["コマンド: L 線分 / XL 構築線 / C 円 / O 距離 オフセット / TR トリム / F 半径 フィレット / I 部品配置 | F3 吸着 / F8 直交 / Ctrl+Z 元に戻す / Ctrl+Y やり直し".into()],
+            cmd_log: vec![
+                "コマンド: L 線分 / XL 構築線 / C 円 / O 距離 オフセット / TR トリム / F 半径 フィレット / I 部品配置".into(),
+                "F3 吸着 / F8 直交 / Ctrl+Z 元に戻す / Ctrl+Y やり直し / Shift+左ドラッグで図面移動".into(),
+            ],
             cmd_history: Vec::new(),
             history_idx: None,
             new_layer_name: "詳細".into(),
@@ -719,15 +722,17 @@ impl eframe::App for CadApp {
             }
         });
 
-        egui::TopBottomPanel::bottom("cmd_panel").min_height(110.0).show(ctx, |ui| {
-            egui::ScrollArea::vertical().max_height(65.0).show(ui, |ui| {
+        egui::TopBottomPanel::bottom("cmd_panel").exact_height(112.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().max_height(62.0).stick_to_bottom(true).show(ui, |ui| {
                 for line in &self.cmd_log {
                     ui.label(line);
                 }
             });
             ui.horizontal(|ui| {
+                ui.set_height(28.0);
                 ui.label("コマンド:");
-                let resp = ui.text_edit_singleline(&mut self.command_input);
+                let edit_width = (ui.available_width() - 72.0).max(160.0);
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.command_input).desired_width(edit_width));
                 if resp.has_focus() {
                     if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.cmd_history.is_empty() {
                         let next = self.history_idx.map(|i| i.saturating_sub(1)).unwrap_or(self.cmd_history.len() - 1);
@@ -750,7 +755,7 @@ impl eframe::App for CadApp {
                     self.execute_command();
                     resp.request_focus();
                 }
-                if ui.button("実行").clicked() {
+                if ui.add_sized([60.0, 24.0], egui::Button::new("実行")).clicked() {
                     self.execute_command();
                 }
             });
@@ -758,8 +763,14 @@ impl eframe::App for CadApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-            if response.dragged_by(egui::PointerButton::Middle) {
+            let shift_down = ui.input(|i| i.modifiers.shift);
+            if response.dragged_by(egui::PointerButton::Middle)
+                || (shift_down && response.dragged_by(egui::PointerButton::Primary))
+            {
                 self.pan += response.drag_delta();
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if shift_down && response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
@@ -784,7 +795,7 @@ impl eframe::App for CadApp {
                 self.tool = ToolMode::Select;
             }
 
-            if response.clicked_by(egui::PointerButton::Primary) {
+            if response.clicked_by(egui::PointerButton::Primary) && !shift_down {
                 if let Some(pt) = hover_world {
                     match self.tool {
                         ToolMode::Select => {
@@ -973,7 +984,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CAD-RS v0.3（マウス作図・吸着・レイヤー色・部品配置）",
+        "CAD-RS v0.3.1（マウス作図・吸着・レイヤー色・部品配置）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
