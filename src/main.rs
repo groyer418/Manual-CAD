@@ -113,6 +113,14 @@ enum ToolMode {
     Fillet,
     InsertPart,
     Dimension,
+    Mirror,
+    PointSym,
+    CircularArray,
+    Move,
+    Copy,
+    Rotate,
+    Scale,
+    Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +152,15 @@ struct CadApp {
     offset_stage: OffsetStage,
     offset_target: Option<String>,
     focus_command: bool,
+    drag_select_start: Option<egui::Pos2>,
+    group_choice: [usize; 4],
+    open_group: Option<usize>,
+    array_cols: usize,
+    array_rows: usize,
+    array_dx: f64,
+    array_dy: f64,
+    array_count: usize,
+    canvas_rect: egui::Rect,
     fillet_radius: f64,
     osnap_enabled: bool,
     ortho_enabled: bool,
@@ -235,6 +252,15 @@ impl Default for CadApp {
             offset_stage: OffsetStage::Distance,
             offset_target: None,
             focus_command: false,
+            drag_select_start: None,
+            group_choice: [0, 0, 0, 0],
+            open_group: None,
+            array_cols: 3,
+            array_rows: 2,
+            array_dx: 30.0,
+            array_dy: 30.0,
+            array_count: 6,
+            canvas_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             fillet_radius: 5.0,
             osnap_enabled: true,
             ortho_enabled: false,
@@ -605,6 +631,218 @@ impl CadApp {
         }
     }
 
+    fn activate_tool(&mut self, mode: ToolMode) {
+        if mode == ToolMode::Offset {
+            self.start_offset(None);
+            return;
+        }
+        self.tool = mode;
+        self.pending_point = None;
+        self.fillet_first = None;
+        self.dim_points.clear();
+        self.offset_target = None;
+        match mode {
+            ToolMode::Mirror => {
+                if self.selected_ids.is_empty() {
+                    self.cmd_log.push("線対称コピー: 先にコピーする要素を選択してください。".into());
+                } else {
+                    self.cmd_log.push("線対称コピー: 対称軸の1点目をクリックしてください。".into());
+                }
+            }
+            ToolMode::PointSym => {
+                if self.selected_ids.is_empty() {
+                    self.cmd_log.push("点対称コピー: 先にコピーする要素を選択してください。".into());
+                } else {
+                    self.cmd_log.push("点対称コピー: 対称の中心をクリックしてください。".into());
+                }
+            }
+            ToolMode::Move | ToolMode::Copy => {
+                if self.selected_ids.is_empty() {
+                    self.cmd_log.push("先に要素を選択してください。".into());
+                } else {
+                    self.cmd_log.push("基点をクリックしてください。".into());
+                }
+            }
+            ToolMode::Rotate => self.cmd_log.push("回転: 要素を選択し、基点をクリックして角度を入力してください。".into()),
+            ToolMode::Scale => self.cmd_log.push("尺度変更: 要素を選択し、基点をクリックして倍率を入力してください。".into()),
+            ToolMode::Rect => self.cmd_log.push("長方形: 1つ目の角をクリックしてください。".into()),
+            ToolMode::CircularArray => {
+                if self.selected_ids.is_empty() {
+                    self.cmd_log.push("円形配列: 先に複写する要素を選択してください。".into());
+                } else {
+                    self.cmd_log.push(format!("円形配列: 個数{}。配列の中心をクリックしてください。", self.array_count));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn transformed_copy(&mut self, src: &Entity, map: &dyn Fn(Vec2) -> Vec2, angle: &dyn Fn(f64) -> f64, flip_arc: bool) -> Entity {
+        let kind = match &src.kind {
+            EntityKind::Line { start, end } => EntityKind::Line { start: map(*start), end: map(*end) },
+            EntityKind::XLine { origin, dir } => {
+                let o = map(*origin);
+                let d = map(Vec2 { x: origin.x + dir.x, y: origin.y + dir.y });
+                EntityKind::XLine { origin: o, dir: Vec2 { x: d.x - o.x, y: d.y - o.y } }
+            }
+            EntityKind::Circle { center, radius } => EntityKind::Circle { center: map(*center), radius: *radius },
+            EntityKind::Arc { center, radius, start_angle, end_angle } => {
+                let (a, b) = if flip_arc {
+                    (angle(*end_angle), angle(*start_angle))
+                } else {
+                    (angle(*start_angle), angle(*end_angle))
+                };
+                EntityKind::Arc { center: map(*center), radius: *radius, start_angle: a, end_angle: b }
+            }
+            EntityKind::Dimension { start, end, offset } => EntityKind::Dimension {
+                start: map(*start),
+                end: map(*end),
+                offset: if flip_arc { -*offset } else { *offset },
+            },
+        };
+        Entity {
+            id: self.next_entity_id(),
+            layer: src.layer.clone(),
+            color_override: src.color_override,
+            linetype_override: src.linetype_override,
+            locked: false,
+            kind,
+        }
+    }
+
+    fn copy_selected_transformed(&mut self, map: &dyn Fn(Vec2) -> Vec2, angle: &dyn Fn(f64) -> f64, flip_arc: bool, label: &str) {
+        let srcs: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+        if srcs.is_empty() {
+            self.cmd_log.push(format!("{label}: コピーする要素が選択されていません。"));
+            return;
+        }
+        self.push_undo();
+        let mut new_ids = Vec::new();
+        for src in &srcs {
+            let copy = self.transformed_copy(src, map, angle, flip_arc);
+            new_ids.push(copy.id.clone());
+            self.entities.push(copy);
+        }
+        self.selected_ids = new_ids;
+        self.cmd_log.push(format!("{label}: {}件をコピーしました。", srcs.len()));
+    }
+
+    fn execute_rect_array(&mut self) {
+        let srcs: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+        if srcs.is_empty() {
+            self.cmd_log.push("矩形配列: 先に複写する要素を選択してください。".into());
+            return;
+        }
+        let (cols, rows, dx, dy) = (self.array_cols.max(1), self.array_rows.max(1), self.array_dx, self.array_dy);
+        self.push_undo();
+        let mut made = 0;
+        for row in 0..rows {
+            for col in 0..cols {
+                if col == 0 && row == 0 {
+                    continue;
+                }
+                let (ox, oy) = (col as f64 * dx, row as f64 * dy);
+                for src in &srcs {
+                    let copy = self.transformed_copy(src, &|pt| Vec2 { x: pt.x + ox, y: pt.y + oy }, &|a| a, false);
+                    self.entities.push(copy);
+                    made += 1;
+                }
+            }
+        }
+        self.cmd_log.push(format!("矩形配列: 横{cols}×縦{rows}で{made}件を複写しました。"));
+    }
+
+    fn execute_circular_array(&mut self, center: Vec2) {
+        let srcs: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+        if srcs.is_empty() {
+            self.cmd_log.push("円形配列: 先に複写する要素を選択してください。".into());
+            return;
+        }
+        let count = self.array_count.max(2);
+        self.push_undo();
+        let mut made = 0;
+        for k in 1..count {
+            let a = std::f64::consts::TAU * k as f64 / count as f64;
+            let (cos, sin) = (a.cos(), a.sin());
+            for src in &srcs {
+                let copy = self.transformed_copy(
+                    src,
+                    &|pt| {
+                        let (x, y) = (pt.x - center.x, pt.y - center.y);
+                        Vec2 { x: center.x + x * cos - y * sin, y: center.y + x * sin + y * cos }
+                    },
+                    &|ang| ang + a,
+                    false,
+                );
+                self.entities.push(copy);
+                made += 1;
+            }
+        }
+        self.cmd_log.push(format!("円形配列: {count}個配置で{made}件を複写しました。"));
+    }
+
+    fn transform_selected_in_place(&mut self, map: &dyn Fn(Vec2) -> Vec2, angle: &dyn Fn(f64) -> f64, radius_scale: f64, label: &str) {
+        let srcs: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+        if srcs.is_empty() {
+            self.cmd_log.push(format!("{label}: 先に要素を選択してください。"));
+            return;
+        }
+        self.push_undo();
+        for src in &srcs {
+            let mut copy = self.transformed_copy(src, map, angle, false);
+            copy.id = src.id.clone();
+            if radius_scale != 1.0 {
+                match &mut copy.kind {
+                    EntityKind::Circle { radius, .. } | EntityKind::Arc { radius, .. } => *radius *= radius_scale,
+                    EntityKind::Dimension { offset, .. } => *offset *= radius_scale,
+                    _ => {}
+                }
+            }
+            if let Some(slot) = self.entities.iter_mut().find(|e| e.id == src.id) {
+                *slot = copy;
+            }
+        }
+        self.cmd_log.push(format!("{label}: {}件を変換しました。", srcs.len()));
+    }
+
+    fn delete_selected(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let before = self.entities.len();
+        self.entities.retain(|e| !self.selected_ids.contains(&e.id) || e.locked);
+        let removed = before - self.entities.len();
+        self.selected_ids.clear();
+        self.cmd_log.push(format!("{removed}件を削除しました。"));
+    }
+
+    fn zoom_extents(&mut self, rect: egui::Rect) {
+        let mut min = Vec2 { x: f64::INFINITY, y: f64::INFINITY };
+        let mut max = Vec2 { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY };
+        for e in &self.entities {
+            if let Some((a, b)) = entity_bbox(e) {
+                min.x = min.x.min(a.x);
+                min.y = min.y.min(a.y);
+                max.x = max.x.max(b.x);
+                max.y = max.y.max(b.y);
+            }
+        }
+        if !min.x.is_finite() {
+            return;
+        }
+        let w = (max.x - min.x).max(1.0);
+        let h = (max.y - min.y).max(1.0);
+        self.zoom = ((rect.width() as f64 / w).min(rect.height() as f64 / h) * 0.9).clamp(0.05, 40.0) as f32;
+        let cx = (min.x + max.x) * 0.5;
+        let cy = (min.y + max.y) * 0.5;
+        self.pan = egui::vec2(
+            rect.width() * 0.5 - cx as f32 * self.zoom,
+            rect.height() * 0.5 + cy as f32 * self.zoom,
+        );
+        self.cmd_log.push("全体表示にしました。".into());
+    }
+
     fn execute_command(&mut self) {
         let raw = self.command_input.trim().to_string();
         if raw.is_empty() {
@@ -620,6 +858,33 @@ impl CadApp {
         self.cmd_history.push(raw.clone());
         self.history_idx = None;
         self.cmd_log.push(format!("> {raw}"));
+        if matches!(self.tool, ToolMode::Rotate | ToolMode::Scale) {
+            if let (Some(base), Ok(v)) = (self.pending_point, raw.parse::<f64>()) {
+                if self.tool == ToolMode::Rotate {
+                    let a = v.to_radians();
+                    let (cos, sin) = (a.cos(), a.sin());
+                    self.transform_selected_in_place(
+                        &|q| {
+                            let (x, y) = (q.x - base.x, q.y - base.y);
+                            Vec2 { x: base.x + x * cos - y * sin, y: base.y + x * sin + y * cos }
+                        },
+                        &|ang| ang + a,
+                        1.0,
+                        "回転",
+                    );
+                } else if v > 0.0 {
+                    self.transform_selected_in_place(
+                        &|q| Vec2 { x: base.x + (q.x - base.x) * v, y: base.y + (q.y - base.y) * v },
+                        &|ang| ang,
+                        v,
+                        "尺度変更",
+                    );
+                }
+                self.pending_point = None;
+                self.command_input.clear();
+                return;
+            }
+        }
         if self.tool == ToolMode::Offset && self.offset_stage == OffsetStage::Distance {
             if let Ok(d) = raw.parse::<f64>() {
                 if d > 0.0 {
@@ -643,6 +908,20 @@ impl CadApp {
             "C" => { self.tool = ToolMode::Circle; self.pending_point = None; }
             "TR" => { self.tool = ToolMode::Trim; self.pending_point = None; }
             "I" => { self.tool = ToolMode::InsertPart; self.pending_point = None; }
+            "M" | "MOVE" => self.activate_tool(ToolMode::Move),
+            "CO" | "CP" | "COPY" => self.activate_tool(ToolMode::Copy),
+            "RO" | "ROTATE" => self.activate_tool(ToolMode::Rotate),
+            "SC" | "SCALE" => self.activate_tool(ToolMode::Scale),
+            "E" | "ERASE" => self.delete_selected(),
+            "REC" | "RECTANG" => self.activate_tool(ToolMode::Rect),
+            "ZE" | "ZOOM" => self.cmd_log.push("全体表示は右パネルの「全体表示」ボタンで実行してください。".into()),
+            "U" | "UNDO" => self.undo(),
+            "MI" | "MIRROR" => self.activate_tool(ToolMode::Mirror),
+            "PS" => self.activate_tool(ToolMode::PointSym),
+            "AR" | "ARRAY" => {
+                self.cmd_log.push("矩形配列: 要素を選択し、右パネルの列数・行数・間隔を設定して「矩形配列を実行」を押してください。".into());
+            }
+            "CA" => self.activate_tool(ToolMode::CircularArray),
             "DIM" | "D" => {
                 self.tool = ToolMode::Dimension;
                 self.pending_point = None;
@@ -683,6 +962,24 @@ impl CadApp {
             rect.left() + self.pan.x + (p.x as f32) * self.zoom,
             rect.top() + self.pan.y - (p.y as f32) * self.zoom,
         )
+    }
+}
+
+fn entity_bbox(e: &Entity) -> Option<(Vec2, Vec2)> {
+    match &e.kind {
+        EntityKind::Line { start, end } => Some((
+            Vec2 { x: start.x.min(end.x), y: start.y.min(end.y) },
+            Vec2 { x: start.x.max(end.x), y: start.y.max(end.y) },
+        )),
+        EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. } => Some((
+            Vec2 { x: center.x - radius, y: center.y - radius },
+            Vec2 { x: center.x + radius, y: center.y + radius },
+        )),
+        EntityKind::Dimension { start, end, .. } => Some((
+            Vec2 { x: start.x.min(end.x), y: start.y.min(end.y) },
+            Vec2 { x: start.x.max(end.x), y: start.y.max(end.y) },
+        )),
+        EntityKind::XLine { .. } => None,
     }
 }
 
@@ -812,10 +1109,48 @@ enum IconKind {
     Fillet,
     Insert,
     Dimension,
+    Mirror,
+    PointSym,
+    Array,
+    Move,
+    Copy,
+    Rotate,
+    Scale,
+    Rect,
     Undo,
     Redo,
     Snap,
     Ortho,
+}
+
+/// グループボタン: 本体クリックで現在の工具、右の三角クリックで切り替えメニュー。
+/// 戻り値: (本体クリック, 三角クリック, 矩形)
+fn group_tool_button(ui: &mut egui::Ui, selected: bool, label: &str, key: &str, kind: IconKind) -> (bool, bool, egui::Rect) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, 58.0), egui::Sense::click());
+    let tri_rect = egui::Rect::from_min_max(egui::pos2(rect.right() - 18.0, rect.top()), rect.max);
+    let painter = ui.painter_at(rect);
+    let fill = if selected {
+        egui::Color32::from_rgb(38, 92, 150)
+    } else if response.hovered() {
+        egui::Color32::from_rgb(70, 76, 84)
+    } else {
+        egui::Color32::from_rgb(45, 49, 55)
+    };
+    painter.rect_filled(rect, 6.0, fill);
+    painter.rect_filled(tri_rect, 6.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 70));
+    let fg = egui::Color32::WHITE;
+    draw_icon(&painter, egui::Rect::from_center_size(egui::pos2(rect.center().x - 9.0, rect.top() + 17.0), egui::vec2(30.0, 30.0)), kind, fg);
+    painter.text(egui::pos2(rect.center().x - 9.0, rect.top() + 38.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.0), fg);
+    painter.text(egui::pos2(rect.center().x - 9.0, rect.top() + 51.0), egui::Align2::CENTER_CENTER, key, egui::FontId::proportional(9.0), egui::Color32::LIGHT_GRAY);
+    let tc = tri_rect.center();
+    painter.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(tc.x - 5.0, tc.y - 3.0), egui::pos2(tc.x + 5.0, tc.y - 3.0), egui::pos2(tc.x, tc.y + 4.0)],
+        fg,
+        egui::Stroke::NONE,
+    ));
+    let clicked = response.clicked();
+    let pos = response.interact_pointer_pos().unwrap_or(rect.center());
+    (clicked && !tri_rect.contains(pos), clicked && tri_rect.contains(pos), rect)
 }
 
 fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: egui::Color32) {
@@ -888,6 +1223,45 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: e
             painter.line_segment([p(-12.0, 0.0), p(-6.0, 3.0)], s);
             painter.line_segment([p(12.0, 0.0), p(6.0, -3.0)], s);
             painter.line_segment([p(12.0, 0.0), p(6.0, 3.0)], s);
+        }
+        IconKind::Mirror => {
+            painter.line_segment([p(0.0, -11.0), p(0.0, 11.0)], thin);
+            painter.line_segment([p(-11.0, 7.0), p(-4.0, -7.0)], s);
+            painter.line_segment([p(11.0, 7.0), p(4.0, -7.0)], s);
+        }
+        IconKind::PointSym => {
+            painter.circle_filled(p(0.0, 0.0), 2.0, color);
+            painter.line_segment([p(-11.0, -7.0), p(-4.0, 4.0)], s);
+            painter.line_segment([p(11.0, 7.0), p(4.0, -4.0)], s);
+        }
+        IconKind::Array => {
+            for dx in [-9.0, 0.0, 9.0] {
+                for dy in [-7.0, 7.0] {
+                    painter.circle_stroke(p(dx, dy), 3.0, s);
+                }
+            }
+        }
+        IconKind::Move => {
+            painter.line_segment([p(-11.0, 0.0), p(11.0, 0.0)], s);
+            painter.line_segment([p(0.0, -11.0), p(0.0, 11.0)], s);
+            painter.line_segment([p(11.0, 0.0), p(6.0, -4.0)], s);
+            painter.line_segment([p(11.0, 0.0), p(6.0, 4.0)], s);
+        }
+        IconKind::Copy => {
+            painter.rect_stroke(egui::Rect::from_min_max(p(-11.0, -4.0), p(3.0, 10.0)), 0.0, s);
+            painter.rect_stroke(egui::Rect::from_min_max(p(-3.0, -10.0), p(11.0, 4.0)), 0.0, s);
+        }
+        IconKind::Rotate => {
+            painter.circle_stroke(p(0.0, 0.0), 8.0, s);
+            painter.line_segment([p(8.0, 0.0), p(12.0, -5.0)], s);
+            painter.circle_filled(p(0.0, 0.0), 2.0, color);
+        }
+        IconKind::Scale => {
+            painter.rect_stroke(egui::Rect::from_min_max(p(-11.0, 2.0), p(-1.0, 11.0)), 0.0, thin);
+            painter.rect_stroke(egui::Rect::from_min_max(p(-11.0, -11.0), p(11.0, 11.0)), 0.0, s);
+        }
+        IconKind::Rect => {
+            painter.rect_stroke(egui::Rect::from_min_max(p(-12.0, -8.0), p(12.0, 8.0)), 0.0, s);
         }
         IconKind::Undo | IconKind::Redo => {
             let flip = if kind == IconKind::Undo { -1.0 } else { 1.0 };
@@ -999,6 +1373,9 @@ impl eframe::App for CadApp {
         if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
             self.ortho_enabled = !self.ortho_enabled;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && ctx.memory(|m| m.focused().is_none()) {
+            self.delete_selected();
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.tool = ToolMode::Select;
             self.pending_point = None;
@@ -1008,27 +1385,61 @@ impl eframe::App for CadApp {
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                for (label, key, mode, icon) in [
-                    ("選択", "Esc", ToolMode::Select, IconKind::Select),
-                    ("線分", "L", ToolMode::Line, IconKind::Line),
-                    ("構築線", "XL", ToolMode::XLine, IconKind::XLine),
-                    ("円", "C", ToolMode::Circle, IconKind::Circle),
-                    ("オフセット", "O", ToolMode::Offset, IconKind::Offset),
-                    ("トリム", "TR", ToolMode::Trim, IconKind::Trim),
-                    ("フィレット", "F", ToolMode::Fillet, IconKind::Fillet),
-                    ("部品配置", "I", ToolMode::InsertPart, IconKind::Insert),
-                    ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension),
-                ] {
-                    if tool_button(ui, self.tool == mode, label, key, icon).clicked() {
-                        if mode == ToolMode::Offset {
-                            self.start_offset(None);
-                        } else {
-                            self.tool = mode;
-                            self.pending_point = None;
-                            self.fillet_first = None;
-                            self.dim_points.clear();
-                            self.offset_target = None;
-                        }
+                if tool_button(ui, self.tool == ToolMode::Select, "選択", "Esc", IconKind::Select).clicked() {
+                    self.activate_tool(ToolMode::Select);
+                    self.open_group = None;
+                }
+                let groups: [(&str, &[(&str, &str, ToolMode, IconKind)]); 4] = [
+                    ("直線系", &[("線分", "L", ToolMode::Line, IconKind::Line), ("構築線", "XL", ToolMode::XLine, IconKind::XLine), ("長方形", "REC", ToolMode::Rect, IconKind::Rect)]),
+                    ("円系", &[("円", "C", ToolMode::Circle, IconKind::Circle), ("フィレット", "F", ToolMode::Fillet, IconKind::Fillet)]),
+                    ("編集系", &[
+                        ("オフセット", "O", ToolMode::Offset, IconKind::Offset),
+                        ("トリム", "TR", ToolMode::Trim, IconKind::Trim),
+                        ("線対称", "MI", ToolMode::Mirror, IconKind::Mirror),
+                        ("点対称", "PS", ToolMode::PointSym, IconKind::PointSym),
+                        ("円形配列", "CA", ToolMode::CircularArray, IconKind::Array),
+                        ("移動", "M", ToolMode::Move, IconKind::Move),
+                        ("複写", "CO", ToolMode::Copy, IconKind::Copy),
+                        ("回転", "RO", ToolMode::Rotate, IconKind::Rotate),
+                        ("尺度", "SC", ToolMode::Scale, IconKind::Scale),
+                    ]),
+                    ("配置系", &[("部品配置", "I", ToolMode::InsertPart, IconKind::Insert), ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension)]),
+                ];
+                let mut menu_anchor: Option<(usize, egui::Rect)> = None;
+                for (gi, (_gname, tools)) in groups.iter().enumerate() {
+                    let choice = self.group_choice[gi].min(tools.len() - 1);
+                    let (label, key, mode, icon) = tools[choice];
+                    let (main_clicked, tri_clicked, rect) = group_tool_button(ui, self.tool == mode, label, key, icon);
+                    if tri_clicked {
+                        self.open_group = if self.open_group == Some(gi) { None } else { Some(gi) };
+                    } else if main_clicked {
+                        self.activate_tool(mode);
+                        self.open_group = None;
+                    }
+                    if self.open_group == Some(gi) {
+                        menu_anchor = Some((gi, rect));
+                    }
+                }
+                if let Some((gi, rect)) = menu_anchor {
+                    let (_gname, tools) = &groups[gi];
+                    let mut chosen: Option<usize> = None;
+                    egui::Area::new(egui::Id::new("tool_group_menu"))
+                        .fixed_pos(egui::pos2(rect.left(), rect.bottom() + 4.0))
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(150.0);
+                                for (ti, (label, key, _mode, _icon)) in tools.iter().enumerate() {
+                                    if ui.selectable_label(self.group_choice[gi] == ti, format!("{label}  ({key})")).clicked() {
+                                        chosen = Some(ti);
+                                    }
+                                }
+                            });
+                        });
+                    if let Some(ti) = chosen {
+                        self.group_choice[gi] = ti;
+                        self.activate_tool(tools[ti].2);
+                        self.open_group = None;
                     }
                 }
                 ui.separator();
@@ -1176,6 +1587,24 @@ impl eframe::App for CadApp {
             }
             ui.add(egui::DragValue::new(&mut self.fillet_radius).prefix("フィレット半径: ").speed(0.5));
             ui.separator();
+            if ui.button("全体表示（ZE）").clicked() {
+                let r = self.canvas_rect;
+                self.zoom_extents(r);
+            }
+            ui.separator();
+            ui.heading("配列複写");
+            ui.add(egui::DragValue::new(&mut self.array_cols).prefix("列数: ").range(1..=50));
+            ui.add(egui::DragValue::new(&mut self.array_rows).prefix("行数: ").range(1..=50));
+            ui.add(egui::DragValue::new(&mut self.array_dx).prefix("横間隔: ").speed(1.0));
+            ui.add(egui::DragValue::new(&mut self.array_dy).prefix("縦間隔: ").speed(1.0));
+            if ui.button("矩形配列を実行（AR）").clicked() {
+                self.execute_rect_array();
+            }
+            ui.add(egui::DragValue::new(&mut self.array_count).prefix("円形配列の個数: ").range(2..=100));
+            if ui.button("円形配列（中心をクリック）").clicked() {
+                self.activate_tool(ToolMode::CircularArray);
+            }
+            ui.separator();
             ui.label(format!("選択中: {}件", self.selected_ids.len()));
             ui.label("選択要素の線種:");
             let current_override = self
@@ -1284,6 +1713,7 @@ impl eframe::App for CadApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+            self.canvas_rect = rect;
             let shift_down = ui.input(|i| i.modifiers.shift);
             if response.dragged_by(egui::PointerButton::Middle)
                 || (shift_down && response.dragged_by(egui::PointerButton::Primary))
@@ -1292,6 +1722,33 @@ impl eframe::App for CadApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             } else if shift_down && response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if self.tool == ToolMode::Select && !shift_down {
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    self.drag_select_start = response.interact_pointer_pos();
+                }
+                if response.drag_stopped_by(egui::PointerButton::Primary) {
+                    if let (Some(start), Some(end)) = (self.drag_select_start.take(), response.interact_pointer_pos()) {
+                        if (end - start).length() > 4.0 {
+                            let crossing = end.x < start.x;
+                            let sel = egui::Rect::from_two_pos(start, end);
+                            let mut ids = Vec::new();
+                            for e in &self.entities {
+                                if let Some((a, b)) = entity_bbox(e) {
+                                    let sa = self.to_screen(rect, a);
+                                    let sb = self.to_screen(rect, b);
+                                    let eb = egui::Rect::from_two_pos(sa, sb);
+                                    let hit = if crossing { sel.intersects(eb) } else { sel.contains_rect(eb) };
+                                    if hit {
+                                        ids.push(e.id.clone());
+                                    }
+                                }
+                            }
+                            self.cmd_log.push(format!("ドラッグ選択: {}件（{}）", ids.len(), if crossing { "交差" } else { "窓" }));
+                            self.selected_ids = ids;
+                        }
+                    }
+                }
             }
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
@@ -1516,6 +1973,98 @@ impl eframe::App for CadApp {
                                 self.cmd_log.push(format!("部品「{}」を配置しました。", part.name));
                             }
                         }
+                        ToolMode::Mirror => {
+                            if self.selected_ids.is_empty() {
+                                self.cmd_log.push("線対称コピー: 先に要素を選択してください。".into());
+                            } else if let Some(axis_a) = self.pending_point.take() {
+                                let axis_b = pt;
+                                let dx = axis_b.x - axis_a.x;
+                                let dy = axis_b.y - axis_a.y;
+                                let len2 = dx * dx + dy * dy;
+                                if len2 < 1e-9 {
+                                    self.cmd_log.push("対称軸の2点が同じ位置です。".into());
+                                } else {
+                                    let theta = dy.atan2(dx);
+                                    self.copy_selected_transformed(
+                                        &|q| {
+                                            let t = ((q.x - axis_a.x) * dx + (q.y - axis_a.y) * dy) / len2;
+                                            let proj = Vec2 { x: axis_a.x + dx * t, y: axis_a.y + dy * t };
+                                            Vec2 { x: 2.0 * proj.x - q.x, y: 2.0 * proj.y - q.y }
+                                        },
+                                        &|a| 2.0 * theta - a,
+                                        true,
+                                        "線対称コピー",
+                                    );
+                                }
+                            } else {
+                                self.pending_point = Some(pt);
+                                self.cmd_log.push("対称軸の2点目をクリックしてください。".into());
+                            }
+                        }
+                        ToolMode::PointSym => {
+                            let center = pt;
+                            self.copy_selected_transformed(
+                                &|q| Vec2 { x: 2.0 * center.x - q.x, y: 2.0 * center.y - q.y },
+                                &|a| a + std::f64::consts::PI,
+                                false,
+                                "点対称コピー",
+                            );
+                        }
+                        ToolMode::CircularArray => {
+                            self.execute_circular_array(pt);
+                        }
+                        ToolMode::Move | ToolMode::Copy => {
+                            if self.selected_ids.is_empty() {
+                                self.cmd_log.push("先に要素を選択してください。".into());
+                            } else if let Some(base) = self.pending_point {
+                                let (ox, oy) = (pt.x - base.x, pt.y - base.y);
+                                if self.tool == ToolMode::Move {
+                                    self.transform_selected_in_place(&|q| Vec2 { x: q.x + ox, y: q.y + oy }, &|a| a, 1.0, "移動");
+                                    self.pending_point = None;
+                                } else {
+                                    self.copy_selected_transformed(&|q| Vec2 { x: q.x + ox, y: q.y + oy }, &|a| a, false, "複写");
+                                    // 複写は基点を保持して連続配置できる
+                                }
+                            } else {
+                                self.pending_point = Some(pt);
+                                self.cmd_log.push(if self.tool == ToolMode::Move { "移動先をクリックしてください。" } else { "複写先をクリックしてください（連続可）。" }.into());
+                            }
+                        }
+                        ToolMode::Rotate | ToolMode::Scale => {
+                            self.pending_point = Some(pt);
+                            self.focus_command = true;
+                            self.cmd_log.push(if self.tool == ToolMode::Rotate {
+                                "回転角度（度）を入力してEnter。"
+                            } else {
+                                "倍率を入力してEnter。"
+                            }.into());
+                        }
+                        ToolMode::Rect => {
+                            if let Some(a) = self.pending_point.take() {
+                                self.push_undo();
+                                let corners = [
+                                    Vec2 { x: a.x, y: a.y },
+                                    Vec2 { x: pt.x, y: a.y },
+                                    Vec2 { x: pt.x, y: pt.y },
+                                    Vec2 { x: a.x, y: pt.y },
+                                ];
+                                for i in 0..4 {
+                                    let id = self.next_entity_id();
+                                    self.entities.push(Entity {
+                                        id,
+                                        layer: self.active_layer.clone(),
+                                        color_override: None,
+                                        linetype_override: None,
+                                        locked: false,
+                                        kind: EntityKind::Line { start: corners[i], end: corners[(i + 1) % 4] },
+                                    });
+                                }
+                                self.cmd_log.push("長方形を作図しました。".into());
+                            } else {
+                                self.pending_point = Some(pt);
+                                self.cmd_log.push("反対側の角をクリックしてください。".into());
+                            }
+                        }
                     }
                 }
             }
@@ -1691,6 +2240,15 @@ impl eframe::App for CadApp {
                 }
             }
 
+            if let (Some(start), Some(cur)) = (self.drag_select_start, pointer_pos) {
+                if self.tool == ToolMode::Select {
+                    let sel = egui::Rect::from_two_pos(start, cur);
+                    let crossing = cur.x < start.x;
+                    let col = if crossing { egui::Color32::from_rgb(80, 220, 120) } else { egui::Color32::from_rgb(80, 160, 255) };
+                    painter.rect_filled(sel, 0.0, egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 40));
+                    painter.rect_stroke(sel, 0.0, egui::Stroke::new(1.5_f32, col));
+                }
+            }
             if let Some((tag, sp)) = self.active_snap {
                 let s = self.to_screen(rect, sp);
                 painter.rect_stroke(egui::Rect::from_center_size(s, egui::vec2(14.0, 14.0)), 2.0, egui::Stroke::new(2.0, egui::Color32::YELLOW));
@@ -1708,7 +2266,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v0.9（部品ライブラリ本体記録）",
+        "Manual-CAD v1.0（AutoCAD基本コマンド）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

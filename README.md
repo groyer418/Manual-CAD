@@ -4,9 +4,17 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v0.9 画面](docs/Manual-CAD-v0.9-ss.png)
+![Manual-CAD v1.0 画面](docs/Manual-CAD-v1.0-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v0.9.exe](Manual-CAD-v0.9.exe)
+ビルド済みEXE: [Manual-CAD-v1.0.exe](Manual-CAD-v1.0.exe)
+
+## v1.0
+
+- Deleteキー削除、ドラッグ複数選択（左→右=窓、右→左=交差）
+- アイコンを直線系/円系/編集系/配置系にグループ化し、横の三角で切り替え
+- 矩形配列（縦横等間隔、AR）と円形配列（CA）
+- 線対称コピー（MI）・点対称コピー（PS）
+- AutoCAD基本コマンド追加: 移動M・複写CO・回転RO・尺度SC・削除E・長方形REC・全体表示ZE・UNDO U
 
 ## v0.9
 
