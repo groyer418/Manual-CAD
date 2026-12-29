@@ -1,6 +1,6 @@
 # AI向けマニュアル: CAD-RSの図面コードを書く
 
-この文書は、Geminiなどの外部AIにCAD-RS用の図面コードやRustコードを書かせるときに、そのまま渡すためのマニュアルである。対象は CAD-RS v0.3.1（Rust + egui/eframe 0.29、Windows EXE）。
+この文書は、Geminiなどの外部AIにCAD-RS用の図面コードやRustコードを書かせるときに、そのまま渡すためのマニュアルである。対象は Manual-CAD v0.4（Rust + egui/eframe 0.29、Windows EXE）。
 
 ## 1. まず守ること
 
@@ -44,6 +44,8 @@
 - `id`: 一意な文字列。重複させない（例: `e21`, `hole1`）。
 - `layer`: レイヤー名。既定は `OUTLINE`（外形線）/ `CENTER`（中心線）/ `PROJ`（投影線）/ `DIM`（寸法）。内部名は英字、画面表示は日本語。
 - `color_override`: `null` ならレイヤー色。`[R,G,B]`（各0〜255）で要素ごとの色上書き。
+- `linetype_override`: `null` ならレイヤーの線種。`"solid"`（実線）/ `"dashed"`（破線・隠れ線）/ `"center"`（一点鎖線・中心線）/ `"phantom"`（二点鎖線・想像線）/ `"dotted"`（点線）/ `"long_dashed"`（長破線）。
+- レイヤー自体にも `linetype` がある。既定は OUTLINE=実線、CENTER=一点鎖線、PROJ=二点鎖線、DIM=実線。中心線は CENTER レイヤーに置けば自動で一点鎖線になる。
 - `locked`: `true` の要素は削除・トリム・色変更の対象にしない。手書き修正の保護用。
 
 注意: このJSONを読み込む入口（AIパッチ適用）は v0.3 にはまだ無い。v0.1にはあった。AIが図面コードを出すときは、上の形式で出し、読み込み口の実装が必要ならその旨を明記すること。実装済みのように書かない。

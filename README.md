@@ -1,10 +1,18 @@
-# CAD-RS
+# Manual-CAD
 
 Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドラインとマウス作図を持つ。
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![CAD-RS v0.3.1 画面](docs/cad_rs-v0.3.1-ss.png)
+![Manual-CAD v0.4 画面](docs/Manual-CAD-v0.4-ss.png)
+
+ビルド済みEXE: [Manual-CAD-v0.4.exe](Manual-CAD-v0.4.exe)
+
+## v0.4 の機能
+
+- 線種6種: 実線 / 破線（隠れ線）/ 一点鎖線（中心線）/ 二点鎖線（想像線）/ 点線 / 長破線。レイヤーごと＋選択要素ごとの上書き、プレビュー付き
+- 中心線レイヤーは最初から一点鎖線、投影線レイヤーは二点鎖線
+- exeファイル名とタイトルを Manual-CAD＋版 に統一し、exeもリポジトリへ同梱
 
 ## v0.3.1 の機能
 

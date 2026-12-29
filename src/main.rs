@@ -7,12 +7,61 @@ pub struct Vec2 {
     pub y: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineType {
+    Solid,
+    Dashed,
+    Center,
+    Phantom,
+    Dotted,
+    LongDashed,
+}
+
+impl LineType {
+    pub fn label(self) -> &'static str {
+        match self {
+            LineType::Solid => "実線",
+            LineType::Dashed => "破線（隠れ線）",
+            LineType::Center => "一点鎖線（中心線）",
+            LineType::Phantom => "二点鎖線（想像線）",
+            LineType::Dotted => "点線",
+            LineType::LongDashed => "長破線",
+        }
+    }
+    pub fn pattern(self) -> &'static [f32] {
+        // 画面ピクセル単位。偶数番目が描画、奇数番目が空白。
+        match self {
+            LineType::Solid => &[],
+            LineType::Dashed => &[14.0, 7.0],
+            LineType::Center => &[36.0, 6.0, 7.0, 6.0],
+            LineType::Phantom => &[36.0, 6.0, 7.0, 6.0, 7.0, 6.0],
+            LineType::Dotted => &[2.0, 6.0],
+            LineType::LongDashed => &[28.0, 8.0],
+        }
+    }
+    pub const ALL: [LineType; 6] = [
+        LineType::Solid,
+        LineType::Dashed,
+        LineType::Center,
+        LineType::Phantom,
+        LineType::Dotted,
+        LineType::LongDashed,
+    ];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerDef {
     pub name: String,
     pub color: [u8; 3],
     pub visible: bool,
     pub locked: bool,
+    #[serde(default = "default_linetype")]
+    pub linetype: LineType,
+}
+
+fn default_linetype() -> LineType {
+    LineType::Solid
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +78,8 @@ pub struct Entity {
     pub id: String,
     pub layer: String,
     pub color_override: Option<[u8; 3]>,
+    #[serde(default)]
+    pub linetype_override: Option<LineType>,
     pub locked: bool,
     pub kind: EntityKind,
 }
@@ -90,23 +141,25 @@ struct CadApp {
 impl Default for CadApp {
     fn default() -> Self {
         let layers = vec![
-            LayerDef { name: "OUTLINE".into(), color: [120, 255, 160], visible: true, locked: false },
-            LayerDef { name: "CENTER".into(), color: [255, 110, 110], visible: true, locked: false },
-            LayerDef { name: "PROJ".into(), color: [130, 190, 255], visible: true, locked: false },
-            LayerDef { name: "DIM".into(), color: [255, 220, 110], visible: true, locked: false },
+            LayerDef { name: "OUTLINE".into(), color: [120, 255, 160], visible: true, locked: false, linetype: LineType::Solid },
+            LayerDef { name: "CENTER".into(), color: [255, 110, 110], visible: true, locked: false, linetype: LineType::Center },
+            LayerDef { name: "PROJ".into(), color: [130, 190, 255], visible: true, locked: false, linetype: LineType::Phantom },
+            LayerDef { name: "DIM".into(), color: [255, 220, 110], visible: true, locked: false, linetype: LineType::Solid },
         ];
         let entities = vec![
-            Entity { id: "e1".into(), layer: "OUTLINE".into(), color_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 } } },
-            Entity { id: "e2".into(), layer: "OUTLINE".into(), color_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 } } },
-            Entity { id: "e3".into(), layer: "OUTLINE".into(), color_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 100.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 60.0 } } },
-            Entity { id: "e4".into(), layer: "OUTLINE".into(), color_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 0.0 } } },
+            Entity { id: "e1".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 } } },
+            Entity { id: "e2".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 } } },
+            Entity { id: "e3".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 100.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 60.0 } } },
+            Entity { id: "e4".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 0.0 } } },
+            Entity { id: "c1".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 1.0, y: 0.0 } } },
+            Entity { id: "c2".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 0.0, y: 1.0 } } },
         ];
         let parts = vec![PartDef {
             name: "M6穴マーク".into(),
             anchor: Vec2 { x: 0.0, y: 0.0 },
             entities: vec![
-                Entity { id: "p_c".into(), layer: "OUTLINE".into(), color_override: Some([255, 200, 60]), locked: false, kind: EntityKind::Circle { center: Vec2 { x: 0.0, y: 0.0 }, radius: 3.0 } },
-                Entity { id: "p_o".into(), layer: "OUTLINE".into(), color_override: Some([255, 200, 60]), locked: false, kind: EntityKind::Circle { center: Vec2 { x: 0.0, y: 0.0 }, radius: 6.0 } },
+                Entity { id: "p_c".into(), layer: "OUTLINE".into(), color_override: Some([255, 200, 60]), linetype_override: None, locked: false, kind: EntityKind::Circle { center: Vec2 { x: 0.0, y: 0.0 }, radius: 3.0 } },
+                Entity { id: "p_o".into(), layer: "OUTLINE".into(), color_override: Some([255, 200, 60]), linetype_override: None, locked: false, kind: EntityKind::Circle { center: Vec2 { x: 0.0, y: 0.0 }, radius: 6.0 } },
             ],
         }];
         Self {
@@ -185,6 +238,12 @@ impl CadApp {
         Some(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
     }
 
+    fn resolve_linetype(&self, e: &Entity) -> LineType {
+        e.linetype_override.unwrap_or_else(|| {
+            self.layers.iter().find(|l| l.name == e.layer).map(|l| l.linetype).unwrap_or(LineType::Solid)
+        })
+    }
+
     fn find_osnap(&self, world: Vec2, tol: f64) -> Option<(&'static str, Vec2)> {
         if !self.osnap_enabled {
             return None;
@@ -254,7 +313,7 @@ impl CadApp {
                         self.entities.push(Entity {
                             id,
                             layer: self.active_layer.clone(),
-                            color_override: None,
+                            color_override: None, linetype_override: None,
                             locked: false,
                             kind: EntityKind::Line {
                                 start: Vec2 { x: start.x + nx, y: start.y + ny },
@@ -273,7 +332,7 @@ impl CadApp {
                         self.entities.push(Entity {
                             id,
                             layer: "PROJ".into(),
-                            color_override: None,
+                            color_override: None, linetype_override: None,
                             locked: false,
                             kind: EntityKind::XLine {
                                 origin: Vec2 { x: origin.x + nx, y: origin.y + ny },
@@ -320,7 +379,7 @@ impl CadApp {
                 self.entities.push(Entity {
                     id: arc_id,
                     layer: self.active_layer.clone(),
-                    color_override: None,
+                    color_override: None, linetype_override: None,
                     locked: false,
                     kind: EntityKind::Arc {
                         center: inter,
@@ -417,6 +476,79 @@ fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let t = (((p.x - a.x) * vx + (p.y - a.y) * vy) / l2).clamp(0.0, 1.0);
     let proj = Vec2 { x: a.x + t * vx, y: a.y + t * vy };
     (p.x - proj.x).hypot(p.y - proj.y)
+}
+
+fn clip_segment_to_rect(a: egui::Pos2, b: egui::Pos2, rect: egui::Rect) -> Option<(egui::Pos2, egui::Pos2)> {
+    let d = b - a;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-d.x, a.x - rect.left()),
+        (d.x, rect.right() - a.x),
+        (-d.y, a.y - rect.top()),
+        (d.y, rect.bottom() - a.y),
+    ] {
+        if p.abs() < 1e-9 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+fn draw_pattern_polyline(painter: &egui::Painter, pts: &[egui::Pos2], linetype: LineType, stroke: egui::Stroke) {
+    if pts.len() < 2 {
+        return;
+    }
+    let pattern = linetype.pattern();
+    if pattern.is_empty() {
+        painter.add(egui::Shape::line(pts.to_vec(), stroke));
+        return;
+    }
+    let mut pattern_idx = 0usize;
+    let mut remaining = pattern[0];
+    for pair in pts.windows(2) {
+        let (mut a, b) = (pair[0], pair[1]);
+        let mut seg_len = a.distance(b);
+        while seg_len > 0.01 {
+            let step = remaining.min(seg_len);
+            let t = step / seg_len;
+            let next = egui::pos2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            if pattern_idx % 2 == 0 {
+                painter.line_segment([a, next], stroke);
+            }
+            a = next;
+            seg_len -= step;
+            remaining -= step;
+            if remaining <= 0.01 {
+                pattern_idx = (pattern_idx + 1) % pattern.len();
+                remaining = pattern[pattern_idx];
+            }
+        }
+    }
+}
+
+fn draw_linetype_preview(ui: &mut egui::Ui, linetype: LineType) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(76.0, 14.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let y = rect.center().y;
+    draw_pattern_polyline(
+        &painter,
+        &[egui::pos2(rect.left() + 2.0, y), egui::pos2(rect.right() - 2.0, y)],
+        linetype,
+        egui::Stroke::new(1.8_f32, egui::Color32::from_rgb(40, 70, 110)),
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,7 +780,7 @@ impl eframe::App for CadApp {
             });
         });
 
-        egui::SidePanel::left("browser_panel").min_width(220.0).show(ctx, |ui| {
+        egui::SidePanel::left("browser_panel").min_width(300.0).show(ctx, |ui| {
             ui.heading("レイヤー（色）");
             for l in &mut self.layers {
                 ui.horizontal(|ui| {
@@ -657,6 +789,18 @@ impl eframe::App for CadApp {
                     if ui.radio_value(&mut self.active_layer, l.name.clone(), layer_display_name(&l.name)).clicked() {}
                     ui.color_edit_button_srgb(&mut l.color);
                 });
+                ui.horizontal(|ui| {
+                    ui.label("　線種:");
+                    egui::ComboBox::from_id_salt(format!("linetype_{}", l.name))
+                        .selected_text(l.linetype.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for lt in LineType::ALL {
+                                ui.selectable_value(&mut l.linetype, lt, lt.label());
+                            }
+                        });
+                    draw_linetype_preview(ui, l.linetype);
+                });
             }
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.new_layer_name);
@@ -664,7 +808,7 @@ impl eframe::App for CadApp {
                 if ui.button("追加").clicked() && !self.new_layer_name.trim().is_empty() {
                     let name = self.new_layer_name.trim().to_uppercase();
                     if !self.layers.iter().any(|l| l.name == name) {
-                        self.layers.push(LayerDef { name: name.clone(), color: self.new_layer_rgb, visible: true, locked: false });
+                        self.layers.push(LayerDef { name: name.clone(), color: self.new_layer_rgb, visible: true, locked: false, linetype: LineType::Solid });
                         self.active_layer = name;
                     }
                 }
@@ -704,6 +848,39 @@ impl eframe::App for CadApp {
             ui.add(egui::DragValue::new(&mut self.fillet_radius).prefix("フィレット半径: ").speed(0.5));
             ui.separator();
             ui.label(format!("選択中: {}件", self.selected_ids.len()));
+            ui.label("選択要素の線種:");
+            let current_override = self
+                .entities
+                .iter()
+                .find(|e| self.selected_ids.contains(&e.id))
+                .map(|e| e.linetype_override);
+            let mut chosen: Option<Option<LineType>> = None;
+            egui::ComboBox::from_id_salt("entity_linetype")
+                .selected_text(match current_override {
+                    Some(Some(lt)) => lt.label(),
+                    _ => "レイヤーに従う",
+                })
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(current_override == Some(None), "レイヤーに従う").clicked() {
+                        chosen = Some(None);
+                    }
+                    for lt in LineType::ALL {
+                        if ui.selectable_label(current_override == Some(Some(lt)), lt.label()).clicked() {
+                            chosen = Some(Some(lt));
+                        }
+                    }
+                });
+            if let Some(value) = chosen {
+                if !self.selected_ids.is_empty() {
+                    self.push_undo();
+                    for e in &mut self.entities {
+                        if self.selected_ids.contains(&e.id) && !e.locked {
+                            e.linetype_override = value;
+                        }
+                    }
+                }
+            }
             if ui.button("選択を金色にする").clicked() {
                 self.push_undo();
                 for e in &mut self.entities {
@@ -810,7 +987,7 @@ impl eframe::App for CadApp {
                             if let Some(p1) = self.pending_point {
                                 self.push_undo();
                                 let id = self.next_entity_id();
-                                self.entities.push(Entity { id, layer: self.active_layer.clone(), color_override: None, locked: false, kind: EntityKind::Line { start: p1, end: pt } });
+                                self.entities.push(Entity { id, layer: self.active_layer.clone(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: p1, end: pt } });
                                 self.pending_point = Some(pt);
                             } else {
                                 self.pending_point = Some(pt);
@@ -823,7 +1000,7 @@ impl eframe::App for CadApp {
                                 if dx.hypot(dy) > 1e-6 {
                                     self.push_undo();
                                     let id = self.next_entity_id();
-                                    self.entities.push(Entity { id, layer: "PROJ".into(), color_override: None, locked: false, kind: EntityKind::XLine { origin: p1, dir: Vec2 { x: dx, y: dy } } });
+                                    self.entities.push(Entity { id, layer: "PROJ".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: p1, dir: Vec2 { x: dx, y: dy } } });
                                 }
                                 self.pending_point = None;
                             } else {
@@ -836,7 +1013,7 @@ impl eframe::App for CadApp {
                                 if r > 1e-6 {
                                     self.push_undo();
                                     let id = self.next_entity_id();
-                                    self.entities.push(Entity { id, layer: self.active_layer.clone(), color_override: None, locked: false, kind: EntityKind::Circle { center: c, radius: r } });
+                                    self.entities.push(Entity { id, layer: self.active_layer.clone(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Circle { center: c, radius: r } });
                                 }
                                 self.pending_point = None;
                             } else {
@@ -895,7 +1072,7 @@ impl eframe::App for CadApp {
                                         },
                                         other => other,
                                     };
-                                    self.entities.push(Entity { id, layer: pe.layer, color_override: pe.color_override, locked: false, kind });
+                                    self.entities.push(Entity { id, layer: pe.layer, color_override: pe.color_override, linetype_override: pe.linetype_override, locked: false, kind });
                                 }
                                 self.cmd_log.push(format!("部品「{}」を配置しました。", part.name));
                             }
@@ -913,9 +1090,15 @@ impl eframe::App for CadApp {
                     color = egui::Color32::WHITE;
                 }
                 let width = if self.selected_ids.contains(&e.id) { 3.5 } else { 2.0 };
+                let linetype = self.resolve_linetype(e);
+                let stroke = egui::Stroke::new(width, color);
                 match &e.kind {
                     EntityKind::Line { start, end } => {
-                        painter.line_segment([self.to_screen(rect, *start), self.to_screen(rect, *end)], egui::Stroke::new(width, color));
+                        let a = self.to_screen(rect, *start);
+                        let b = self.to_screen(rect, *end);
+                        if let Some((a, b)) = clip_segment_to_rect(a, b, rect) {
+                            draw_pattern_polyline(&painter, &[a, b], linetype, stroke);
+                        }
                     }
                     EntityKind::XLine { origin, dir } => {
                         let len = dir.x.hypot(dir.y).max(1e-6);
@@ -923,20 +1106,28 @@ impl eframe::App for CadApp {
                         let uy = dir.y / len * 5000.0;
                         let a = self.to_screen(rect, Vec2 { x: origin.x - ux, y: origin.y - uy });
                         let b = self.to_screen(rect, Vec2 { x: origin.x + ux, y: origin.y + uy });
-                        painter.line_segment([a, b], egui::Stroke::new(1.0, color));
+                        if let Some((a, b)) = clip_segment_to_rect(a, b, rect) {
+                            draw_pattern_polyline(&painter, &[a, b], linetype, egui::Stroke::new(1.2_f32, color));
+                        }
                     }
                     EntityKind::Circle { center, radius } => {
-                        painter.circle_stroke(self.to_screen(rect, *center), (*radius as f32) * self.zoom, egui::Stroke::new(width, color));
+                        let segs = 96;
+                        let mut pts = Vec::with_capacity(segs + 1);
+                        for i in 0..=segs {
+                            let a = (i as f64 / segs as f64) * std::f64::consts::TAU;
+                            pts.push(self.to_screen(rect, Vec2 { x: center.x + a.cos() * radius, y: center.y + a.sin() * radius }));
+                        }
+                        draw_pattern_polyline(&painter, &pts, linetype, stroke);
                     }
                     EntityKind::Arc { center, radius, start_angle, end_angle } => {
-                        let segs = 24;
+                        let segs = 48;
                         let mut pts = Vec::with_capacity(segs + 1);
                         for i in 0..=segs {
                             let t = i as f64 / segs as f64;
                             let a = start_angle + (end_angle - start_angle) * t;
                             pts.push(self.to_screen(rect, Vec2 { x: center.x + a.cos() * radius, y: center.y + a.sin() * radius }));
                         }
-                        painter.add(egui::Shape::line(pts, egui::Stroke::new(width, color)));
+                        draw_pattern_polyline(&painter, &pts, linetype, stroke);
                     }
                 }
             }
@@ -984,7 +1175,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "CAD-RS v0.3.1（マウス作図・吸着・レイヤー色・部品配置）",
+        "Manual-CAD v0.4（線種・日本語アイコン・部品配置）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
