@@ -102,7 +102,7 @@ impl Default for CadApp {
             Entity { id: "e4".into(), layer: "OUTLINE".into(), color_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 0.0 } } },
         ];
         let parts = vec![PartDef {
-            name: "M6_HoleMark".into(),
+            name: "M6穴マーク".into(),
             anchor: Vec2 { x: 0.0, y: 0.0 },
             entities: vec![
                 Entity { id: "p_c".into(), layer: "OUTLINE".into(), color_override: Some([255, 200, 60]), locked: false, kind: EntityKind::Circle { center: Vec2 { x: 0.0, y: 0.0 }, radius: 3.0 } },
@@ -125,12 +125,12 @@ impl Default for CadApp {
             ortho_enabled: false,
             active_snap: None,
             command_input: String::new(),
-            cmd_log: vec!["Tools: L, XL, C, O <dist>, TR, F <r>, I | F3 OSNAP, F8 ORTHO, Ctrl+Z/Y".into()],
+            cmd_log: vec!["コマンド: L 線分 / XL 構築線 / C 円 / O 距離 オフセット / TR トリム / F 半径 フィレット / I 部品配置 | F3 吸着 / F8 直交 / Ctrl+Z 元に戻す / Ctrl+Y やり直し".into()],
             cmd_history: Vec::new(),
             history_idx: None,
-            new_layer_name: "DETAIL".into(),
+            new_layer_name: "詳細".into(),
             new_layer_rgb: [180, 120, 255],
-            part_name_input: "Part1".into(),
+            part_name_input: "部品1".into(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pan: egui::vec2(200.0, 380.0),
@@ -154,7 +154,7 @@ impl CadApp {
             self.redo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone() });
             self.entities = snap.entities;
             self.layers = snap.layers;
-            self.cmd_log.push("Undo.".into());
+            self.cmd_log.push("元に戻しました。".into());
         }
     }
 
@@ -163,7 +163,7 @@ impl CadApp {
             self.undo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone() });
             self.entities = snap.entities;
             self.layers = snap.layers;
-            self.cmd_log.push("Redo.".into());
+            self.cmd_log.push("やり直しました。".into());
         }
     }
 
@@ -199,15 +199,15 @@ impl CadApp {
             }
             match &e.kind {
                 EntityKind::Line { start, end } => {
-                    check("END", *start);
-                    check("END", *end);
-                    check("MID", Vec2 { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 });
+                    check("端点", *start);
+                    check("端点", *end);
+                    check("中点", Vec2 { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 });
                 }
                 EntityKind::Circle { center, .. } | EntityKind::Arc { center, .. } => {
-                    check("CEN", *center);
+                    check("中心", *center);
                 }
                 EntityKind::XLine { origin, .. } => {
-                    check("END", *origin);
+                    check("端点", *origin);
                 }
             }
         }
@@ -233,7 +233,7 @@ impl CadApp {
     fn do_offset_selected(&mut self, dist: f64) {
         let targets: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
         if targets.is_empty() {
-            self.cmd_log.push("Select a line or XLine first for OFFSET.".into());
+            self.cmd_log.push("オフセットする線分または構築線を先に選択してください。".into());
             return;
         }
         self.push_undo();
@@ -283,7 +283,7 @@ impl CadApp {
                 _ => {}
             }
         }
-        self.cmd_log.push(format!("OFFSET +{added} entities."));
+        self.cmd_log.push(format!("オフセットを{added}件追加しました。"));
     }
 
     fn do_fillet_two(&mut self, id1: &str, id2: &str, radius: f64) {
@@ -299,7 +299,7 @@ impl CadApp {
         let (EntityKind::Line { start: a1, end: a2 }, EntityKind::Line { start: b1, end: b2 }) =
             (self.entities[i1].kind.clone(), self.entities[i2].kind.clone())
         else {
-            self.cmd_log.push("FILLET currently supports two lines.".into());
+            self.cmd_log.push("フィレットは現在、2本の線分だけに対応しています。".into());
             return;
         };
         if let Some(inter) = line_intersect(a1, a2, b1, b2) {
@@ -326,7 +326,7 @@ impl CadApp {
                         end_angle: (pb.y - inter.y).atan2(pb.x - inter.x),
                     },
                 });
-                self.cmd_log.push(format!("FILLET R={radius:.1} added."));
+                self.cmd_log.push(format!("フィレット R={radius:.1} を追加しました。"));
             }
         }
     }
@@ -372,9 +372,9 @@ impl CadApp {
                 self.push_undo();
                 let locked_layers: Vec<String> = self.layers.iter().filter(|l| l.locked).map(|l| l.name.clone()).collect();
                 self.entities.retain(|e| e.locked || locked_layers.contains(&e.layer));
-                self.cmd_log.push("Cleared unlocked entities.".into());
+                self.cmd_log.push("ロックされていない要素を削除しました。".into());
             }
-            _ => self.cmd_log.push("Unknown command.".into()),
+            _ => self.cmd_log.push("不明なコマンドです。".into()),
         }
         self.command_input.clear();
     }
@@ -416,6 +416,180 @@ fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     (p.x - proj.x).hypot(p.y - proj.y)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconKind {
+    Select,
+    Line,
+    XLine,
+    Circle,
+    Offset,
+    Trim,
+    Fillet,
+    Insert,
+    Undo,
+    Redo,
+    Snap,
+    Ortho,
+}
+
+fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: egui::Color32) {
+    let c = rect.center();
+    let s = egui::Stroke::new(2.0_f32, color);
+    let thin = egui::Stroke::new(1.4_f32, color);
+    let p = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
+    match kind {
+        IconKind::Select => {
+            let pts = vec![p(-6.0, -10.0), p(7.0, 2.0), p(1.0, 3.0), p(5.0, 10.0), p(1.0, 11.0), p(-2.0, 4.0), p(-6.0, 8.0)];
+            painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+        }
+        IconKind::Line => {
+            painter.line_segment([p(-10.0, 8.0), p(10.0, -8.0)], s);
+            for q in [p(-10.0, 8.0), p(10.0, -8.0)] {
+                painter.rect_stroke(egui::Rect::from_center_size(q, egui::vec2(6.0, 6.0)), 0.0, thin);
+            }
+        }
+        IconKind::XLine => {
+            painter.line_segment([p(-13.0, 9.0), p(13.0, -9.0)], thin);
+            painter.circle_filled(c, 2.5, color);
+            painter.line_segment([p(-13.0, 4.0), p(-8.0, 9.0)], thin);
+            painter.line_segment([p(8.0, -9.0), p(13.0, -4.0)], thin);
+        }
+        IconKind::Circle => {
+            painter.circle_stroke(c, 10.0, s);
+            painter.circle_filled(c, 2.0, color);
+            painter.line_segment([c, p(7.0, -7.0)], thin);
+        }
+        IconKind::Offset => {
+            painter.line_segment([p(-11.0, 9.0), p(5.0, -9.0)], s);
+            for i in 0..3 {
+                let t = i as f32 * 6.0;
+                painter.line_segment([p(-3.0 + t * 0.55, 9.0 - t), p(0.0 + t * 0.55, 4.0 - t)], thin);
+            }
+            painter.line_segment([p(-5.0, 0.0), p(4.0, 0.0)], thin);
+            painter.line_segment([p(4.0, 0.0), p(1.0, -3.0)], thin);
+            painter.line_segment([p(4.0, 0.0), p(1.0, 3.0)], thin);
+        }
+        IconKind::Trim => {
+            painter.line_segment([p(-13.0, 4.0), p(-4.0, 4.0)], s);
+            painter.line_segment([p(4.0, 4.0), p(13.0, 4.0)], s);
+            painter.line_segment([p(0.0, -10.0), p(0.0, 10.0)], thin);
+            let red = egui::Color32::from_rgb(255, 110, 110);
+            let rs = egui::Stroke::new(2.0_f32, red);
+            painter.line_segment([p(-5.0, -9.0), p(5.0, 1.0)], rs);
+            painter.line_segment([p(5.0, -9.0), p(-5.0, 1.0)], rs);
+        }
+        IconKind::Fillet => {
+            painter.line_segment([p(-11.0, 10.0), p(-11.0, -2.0)], s);
+            painter.line_segment([p(1.0, -10.0), p(11.0, -10.0)], s);
+            let mut pts = Vec::new();
+            for i in 0..=8 {
+                let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::FRAC_PI_2;
+                pts.push(egui::pos2(c.x + 1.0 + a.cos() * 12.0, c.y + 2.0 + a.sin() * 12.0));
+            }
+            painter.add(egui::Shape::line(pts, s));
+        }
+        IconKind::Insert => {
+            painter.rect_stroke(egui::Rect::from_center_size(p(-3.0, 2.0), egui::vec2(16.0, 16.0)), 2.0, s);
+            painter.circle_stroke(p(-3.0, 2.0), 4.0, thin);
+            painter.line_segment([p(8.0, -10.0), p(8.0, -2.0)], s);
+            painter.line_segment([p(4.0, -6.0), p(12.0, -6.0)], s);
+        }
+        IconKind::Undo | IconKind::Redo => {
+            let flip = if kind == IconKind::Undo { -1.0 } else { 1.0 };
+            let pts = vec![
+                p(flip * 10.0, -5.0),
+                p(flip * -2.0, -5.0),
+                p(flip * -8.0, -1.0),
+                p(flip * -8.0, 5.0),
+                p(flip * -3.0, 9.0),
+                p(flip * 8.0, 9.0),
+            ];
+            painter.add(egui::Shape::line(pts, s));
+            let tip = p(flip * 10.0, -5.0);
+            painter.line_segment([tip, p(flip * 4.0, -9.0)], s);
+            painter.line_segment([tip, p(flip * 4.0, -1.0)], s);
+        }
+        IconKind::Snap => {
+            painter.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)), 1.0, s);
+            painter.circle_filled(c, 2.5, color);
+            painter.line_segment([p(-13.0, 0.0), p(-8.0, 0.0)], thin);
+            painter.line_segment([p(8.0, 0.0), p(13.0, 0.0)], thin);
+            painter.line_segment([p(0.0, -13.0), p(0.0, -8.0)], thin);
+            painter.line_segment([p(0.0, 8.0), p(0.0, 13.0)], thin);
+        }
+        IconKind::Ortho => {
+            painter.line_segment([p(-10.0, 10.0), p(-10.0, -10.0)], s);
+            painter.line_segment([p(-10.0, 10.0), p(11.0, 10.0)], s);
+            painter.rect_stroke(egui::Rect::from_min_size(p(-10.0, 3.0), egui::vec2(7.0, 7.0)), 0.0, thin);
+        }
+    }
+}
+
+fn tool_button(ui: &mut egui::Ui, selected: bool, label: &str, key: &str, kind: IconKind) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(66.0, 58.0), egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    let fill = if selected {
+        egui::Color32::from_rgb(38, 92, 150)
+    } else if response.hovered() {
+        egui::Color32::from_rgb(52, 58, 68)
+    } else {
+        egui::Color32::from_rgb(34, 38, 46)
+    };
+    painter.rect_filled(rect, 6.0, fill);
+    painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(90, 98, 110)));
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 17.0), egui::vec2(30.0, 26.0));
+    draw_icon(&painter, icon_rect, kind, egui::Color32::from_rgb(235, 240, 245));
+    painter.text(
+        egui::pos2(rect.center().x, rect.top() + 39.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.0),
+        egui::Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2(rect.center().x, rect.top() + 51.0),
+        egui::Align2::CENTER_CENTER,
+        key,
+        egui::FontId::proportional(9.0),
+        egui::Color32::from_rgb(170, 180, 192),
+    );
+    response.on_hover_text(format!("{label}（{key}）"))
+}
+
+fn layer_display_name(name: &str) -> &str {
+    match name {
+        "OUTLINE" => "外形線",
+        "CENTER" => "中心線",
+        "PROJ" => "投影線",
+        "DIM" => "寸法",
+        other => other,
+    }
+}
+
+fn install_japanese_font(ctx: &egui::Context) {
+    let candidates = [
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
+        r"Z:\usr\share\fonts\opentype\noto\NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("japanese".to_owned(), egui::FontData::from_owned(bytes));
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.push("japanese".to_owned());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push("japanese".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
 impl eframe::App for CadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
@@ -438,44 +612,53 @@ impl eframe::App for CadApp {
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                for (label, mode) in [
-                    ("Select", ToolMode::Select),
-                    ("Line (L)", ToolMode::Line),
-                    ("XLine (XL)", ToolMode::XLine),
-                    ("Circle (C)", ToolMode::Circle),
-                    ("Offset (O)", ToolMode::Offset),
-                    ("Trim (TR)", ToolMode::Trim),
-                    ("Fillet (F)", ToolMode::Fillet),
-                    ("Insert (I)", ToolMode::InsertPart),
+                for (label, key, mode, icon) in [
+                    ("選択", "Esc", ToolMode::Select, IconKind::Select),
+                    ("線分", "L", ToolMode::Line, IconKind::Line),
+                    ("構築線", "XL", ToolMode::XLine, IconKind::XLine),
+                    ("円", "C", ToolMode::Circle, IconKind::Circle),
+                    ("オフセット", "O", ToolMode::Offset, IconKind::Offset),
+                    ("トリム", "TR", ToolMode::Trim, IconKind::Trim),
+                    ("フィレット", "F", ToolMode::Fillet, IconKind::Fillet),
+                    ("部品配置", "I", ToolMode::InsertPart, IconKind::Insert),
                 ] {
-                    if ui.selectable_label(self.tool == mode, label).clicked() {
+                    if tool_button(ui, self.tool == mode, label, key, icon).clicked() {
                         self.tool = mode;
                         self.pending_point = None;
                         self.fillet_first = None;
                     }
                 }
                 ui.separator();
-                ui.checkbox(&mut self.osnap_enabled, "OSNAP(F3)");
-                ui.checkbox(&mut self.ortho_enabled, "ORTHO(F8)");
-                if ui.button("Undo").clicked() { self.undo(); }
-                if ui.button("Redo").clicked() { self.redo(); }
+                if tool_button(ui, self.osnap_enabled, "吸着", "F3", IconKind::Snap).clicked() {
+                    self.osnap_enabled = !self.osnap_enabled;
+                }
+                if tool_button(ui, self.ortho_enabled, "直交", "F8", IconKind::Ortho).clicked() {
+                    self.ortho_enabled = !self.ortho_enabled;
+                }
+                ui.separator();
+                if tool_button(ui, false, "元に戻す", "Ctrl+Z", IconKind::Undo).clicked() {
+                    self.undo();
+                }
+                if tool_button(ui, false, "やり直し", "Ctrl+Y", IconKind::Redo).clicked() {
+                    self.redo();
+                }
             });
         });
 
         egui::SidePanel::left("browser_panel").min_width(220.0).show(ctx, |ui| {
-            ui.heading("Layers (RGB)");
+            ui.heading("レイヤー（色）");
             for l in &mut self.layers {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut l.visible, "");
-                    ui.checkbox(&mut l.locked, "L");
-                    if ui.radio_value(&mut self.active_layer, l.name.clone(), &l.name).clicked() {}
+                    ui.checkbox(&mut l.visible, "表示");
+                    ui.checkbox(&mut l.locked, "ロック");
+                    if ui.radio_value(&mut self.active_layer, l.name.clone(), layer_display_name(&l.name)).clicked() {}
                     ui.color_edit_button_srgb(&mut l.color);
                 });
             }
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.new_layer_name);
                 ui.color_edit_button_srgb(&mut self.new_layer_rgb);
-                if ui.button("+").clicked() && !self.new_layer_name.trim().is_empty() {
+                if ui.button("追加").clicked() && !self.new_layer_name.trim().is_empty() {
                     let name = self.new_layer_name.trim().to_uppercase();
                     if !self.layers.iter().any(|l| l.name == name) {
                         self.layers.push(LayerDef { name: name.clone(), color: self.new_layer_rgb, visible: true, locked: false });
@@ -485,7 +668,7 @@ impl eframe::App for CadApp {
             });
 
             ui.separator();
-            ui.heading("Parts (Snap CEN)");
+            ui.heading("部品（中心に吸着）");
             for (idx, p) in self.parts.iter().enumerate() {
                 if ui.selectable_label(self.selected_part == idx, &p.name).clicked() {
                     self.selected_part = idx;
@@ -494,7 +677,7 @@ impl eframe::App for CadApp {
             }
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.part_name_input);
-                if ui.button("Save Sel").clicked() && !self.selected_ids.is_empty() {
+                if ui.button("選択を登録").clicked() && !self.selected_ids.is_empty() {
                     let base = self.entities.iter().find(|e| self.selected_ids.contains(&e.id)).cloned();
                     let anchor = base.map(|e| match e.kind {
                         EntityKind::Circle { center, .. } => center,
@@ -504,21 +687,21 @@ impl eframe::App for CadApp {
                     }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
                     let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
                     self.parts.push(PartDef { name: self.part_name_input.clone(), anchor, entities: ents });
-                    self.cmd_log.push(format!("Saved part '{}'.", self.part_name_input));
+                    self.cmd_log.push(format!("部品「{}」を登録しました。", self.part_name_input));
                 }
             });
         });
 
         egui::SidePanel::right("props_panel").min_width(210.0).show(ctx, |ui| {
-            ui.heading("Params");
-            ui.add(egui::DragValue::new(&mut self.offset_dist).prefix("Offset: ").speed(0.5));
-            if ui.button("Apply Offset").clicked() {
+            ui.heading("設定");
+            ui.add(egui::DragValue::new(&mut self.offset_dist).prefix("オフセット距離: ").speed(0.5));
+            if ui.button("オフセット実行").clicked() {
                 self.do_offset_selected(self.offset_dist);
             }
-            ui.add(egui::DragValue::new(&mut self.fillet_radius).prefix("Fillet R: ").speed(0.5));
+            ui.add(egui::DragValue::new(&mut self.fillet_radius).prefix("フィレット半径: ").speed(0.5));
             ui.separator();
-            ui.label(format!("Selected: {}", self.selected_ids.len()));
-            if ui.button("Override RGB (Gold)").clicked() {
+            ui.label(format!("選択中: {}件", self.selected_ids.len()));
+            if ui.button("選択を金色にする").clicked() {
                 self.push_undo();
                 for e in &mut self.entities {
                     if self.selected_ids.contains(&e.id) && !e.locked {
@@ -526,7 +709,7 @@ impl eframe::App for CadApp {
                     }
                 }
             }
-            if ui.button("Clear Override").clicked() {
+            if ui.button("色を元に戻す").clicked() {
                 self.push_undo();
                 for e in &mut self.entities {
                     if self.selected_ids.contains(&e.id) && !e.locked {
@@ -543,7 +726,7 @@ impl eframe::App for CadApp {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Command:");
+                ui.label("コマンド:");
                 let resp = ui.text_edit_singleline(&mut self.command_input);
                 if resp.has_focus() {
                     if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.cmd_history.is_empty() {
@@ -567,7 +750,7 @@ impl eframe::App for CadApp {
                     self.execute_command();
                     resp.request_focus();
                 }
-                if ui.button("Run").clicked() {
+                if ui.button("実行").clicked() {
                     self.execute_command();
                 }
             });
@@ -666,7 +849,7 @@ impl eframe::App for CadApp {
                             if let Some(idx) = hit {
                                 self.push_undo();
                                 self.entities.remove(idx);
-                                self.cmd_log.push("Trimmed segment.".into());
+                                self.cmd_log.push("線分をトリムしました。".into());
                             }
                         }
                         ToolMode::Fillet => {
@@ -703,7 +886,7 @@ impl eframe::App for CadApp {
                                     };
                                     self.entities.push(Entity { id, layer: pe.layer, color_override: pe.color_override, locked: false, kind });
                                 }
-                                self.cmd_log.push(format!("Inserted part '{}'.", part.name));
+                                self.cmd_log.push(format!("部品「{}」を配置しました。", part.name));
                             }
                         }
                     }
@@ -783,10 +966,18 @@ impl eframe::App for CadApp {
 }
 
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions::default();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1024.0, 640.0]),
+        ..Default::default()
+    };
     eframe::run_native(
-        "CAD-RS v0.2 (Mouse + OSNAP + Layer RGB + Offset/Trim/Fillet + Parts)",
+        "CAD-RS v0.3（マウス作図・吸着・レイヤー色・部品配置）",
         options,
-        Box::new(|_cc| Ok(Box::new(CadApp::default()))),
+        Box::new(|cc| {
+            install_japanese_font(&cc.egui_ctx);
+            Ok(Box::new(CadApp::default()))
+        }),
     )
 }
