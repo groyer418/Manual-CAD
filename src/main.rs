@@ -115,10 +115,18 @@ enum ToolMode {
     Dimension,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffsetStage {
+    Distance,
+    Object,
+    Side,
+}
+
 #[derive(Debug, Clone)]
 struct Snapshot {
     entities: Vec<Entity>,
     layers: Vec<LayerDef>,
+    parts: Vec<PartDef>,
 }
 
 struct CadApp {
@@ -133,6 +141,9 @@ struct CadApp {
     fillet_first: Option<String>,
     dim_points: Vec<Vec2>,
     offset_dist: f64,
+    offset_stage: OffsetStage,
+    offset_target: Option<String>,
+    focus_command: bool,
     fillet_radius: f64,
     osnap_enabled: bool,
     ortho_enabled: bool,
@@ -189,6 +200,9 @@ impl Default for CadApp {
             fillet_first: None,
             dim_points: Vec::new(),
             offset_dist: 10.0,
+            offset_stage: OffsetStage::Distance,
+            offset_target: None,
+            focus_command: false,
             fillet_radius: 5.0,
             osnap_enabled: true,
             ortho_enabled: false,
@@ -214,7 +228,7 @@ impl Default for CadApp {
 
 impl CadApp {
     fn push_undo(&mut self) {
-        self.undo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone() });
+        self.undo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone(), parts: self.parts.clone() });
         if self.undo_stack.len() > 64 {
             self.undo_stack.remove(0);
         }
@@ -223,18 +237,26 @@ impl CadApp {
 
     fn undo(&mut self) {
         if let Some(snap) = self.undo_stack.pop() {
-            self.redo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone() });
+            self.redo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone(), parts: self.parts.clone() });
             self.entities = snap.entities;
             self.layers = snap.layers;
+            self.parts = snap.parts;
+            if self.selected_part >= self.parts.len() {
+                self.selected_part = self.parts.len().saturating_sub(1);
+            }
             self.cmd_log.push("元に戻しました。".into());
         }
     }
 
     fn redo(&mut self) {
         if let Some(snap) = self.redo_stack.pop() {
-            self.undo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone() });
+            self.undo_stack.push(Snapshot { entities: self.entities.clone(), layers: self.layers.clone(), parts: self.parts.clone() });
             self.entities = snap.entities;
             self.layers = snap.layers;
+            self.parts = snap.parts;
+            if self.selected_part >= self.parts.len() {
+                self.selected_part = self.parts.len().saturating_sub(1);
+            }
             self.cmd_log.push("やり直しました。".into());
         }
     }
@@ -312,60 +334,79 @@ impl CadApp {
         format!("e{}", self.next_id)
     }
 
-    fn do_offset_selected(&mut self, dist: f64) {
-        let targets: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
-        if targets.is_empty() {
-            self.cmd_log.push("オフセットする線分または構築線を先に選択してください。".into());
-            return;
-        }
-        self.push_undo();
-        let mut added = 0;
-        for e in targets {
-            match e.kind {
-                EntityKind::Line { start, end } => {
-                    let dx = end.x - start.x;
-                    let dy = end.y - start.y;
-                    let len = dx.hypot(dy);
-                    if len > 1e-9 {
-                        let nx = -dy / len * dist;
-                        let ny = dx / len * dist;
-                        let id = self.next_entity_id();
-                        self.entities.push(Entity {
-                            id,
-                            layer: self.active_layer.clone(),
-                            color_override: None, linetype_override: None,
-                            locked: false,
-                            kind: EntityKind::Line {
-                                start: Vec2 { x: start.x + nx, y: start.y + ny },
-                                end: Vec2 { x: end.x + nx, y: end.y + ny },
-                            },
-                        });
-                        added += 1;
-                    }
-                }
-                EntityKind::XLine { origin, dir } => {
-                    let len = dir.x.hypot(dir.y);
-                    if len > 1e-9 {
-                        let nx = -dir.y / len * dist;
-                        let ny = dir.x / len * dist;
-                        let id = self.next_entity_id();
-                        self.entities.push(Entity {
-                            id,
-                            layer: "PROJ".into(),
-                            color_override: None, linetype_override: None,
-                            locked: false,
-                            kind: EntityKind::XLine {
-                                origin: Vec2 { x: origin.x + nx, y: origin.y + ny },
-                                dir,
-                            },
-                        });
-                        added += 1;
-                    }
-                }
-                _ => {}
+    fn start_offset(&mut self, dist: Option<f64>) {
+        self.tool = ToolMode::Offset;
+        self.pending_point = None;
+        self.offset_target = None;
+        match dist {
+            Some(d) if d > 0.0 => {
+                self.offset_dist = d;
+                self.offset_stage = OffsetStage::Object;
+                self.cmd_log.push(format!(
+                    "オフセット距離 {}。オフセットするオブジェクトを選択してください。",
+                    trim_num(d)
+                ));
+            }
+            _ => {
+                self.offset_stage = OffsetStage::Distance;
+                self.focus_command = true;
+                self.cmd_log.push(format!(
+                    "オフセット距離を指定してください（現在 {}）。数値を入力してEnter。",
+                    trim_num(self.offset_dist)
+                ));
             }
         }
-        self.cmd_log.push(format!("オフセットを{added}件追加しました。"));
+    }
+
+    fn offset_kind_toward(&self, e: &Entity, side: Vec2) -> Option<EntityKind> {
+        let dist = self.offset_dist.abs();
+        match &e.kind {
+            EntityKind::Line { start, end } => {
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let len = dx.hypot(dy);
+                if len < 1e-9 {
+                    return None;
+                }
+                let nx = -dy / len;
+                let ny = dx / len;
+                let sign = if (side.x - start.x) * nx + (side.y - start.y) * ny >= 0.0 { 1.0 } else { -1.0 };
+                Some(EntityKind::Line {
+                    start: Vec2 { x: start.x + nx * dist * sign, y: start.y + ny * dist * sign },
+                    end: Vec2 { x: end.x + nx * dist * sign, y: end.y + ny * dist * sign },
+                })
+            }
+            EntityKind::XLine { origin, dir } => {
+                let len = dir.x.hypot(dir.y);
+                if len < 1e-9 {
+                    return None;
+                }
+                let nx = -dir.y / len;
+                let ny = dir.x / len;
+                let sign = if (side.x - origin.x) * nx + (side.y - origin.y) * ny >= 0.0 { 1.0 } else { -1.0 };
+                Some(EntityKind::XLine {
+                    origin: Vec2 { x: origin.x + nx * dist * sign, y: origin.y + ny * dist * sign },
+                    dir: *dir,
+                })
+            }
+            EntityKind::Circle { center, radius } => {
+                let outside = (side.x - center.x).hypot(side.y - center.y) >= *radius;
+                let r = if outside { radius + dist } else { radius - dist };
+                if r <= 0.0 {
+                    return None;
+                }
+                Some(EntityKind::Circle { center: *center, radius: r })
+            }
+            EntityKind::Arc { center, radius, start_angle, end_angle } => {
+                let outside = (side.x - center.x).hypot(side.y - center.y) >= *radius;
+                let r = if outside { radius + dist } else { radius - dist };
+                if r <= 0.0 {
+                    return None;
+                }
+                Some(EntityKind::Arc { center: *center, radius: r, start_angle: *start_angle, end_angle: *end_angle })
+            }
+            EntityKind::Dimension { .. } => None,
+        }
     }
 
     fn do_fillet_two(&mut self, id1: &str, id2: &str, radius: f64) {
@@ -526,6 +567,22 @@ impl CadApp {
         self.cmd_history.push(raw.clone());
         self.history_idx = None;
         self.cmd_log.push(format!("> {raw}"));
+        if self.tool == ToolMode::Offset && self.offset_stage == OffsetStage::Distance {
+            if let Ok(d) = raw.parse::<f64>() {
+                if d > 0.0 {
+                    self.offset_dist = d;
+                    self.offset_stage = OffsetStage::Object;
+                    self.cmd_log.push(format!(
+                        "オフセット距離 {}。オフセットするオブジェクトを選択してください。",
+                        trim_num(d)
+                    ));
+                } else {
+                    self.cmd_log.push("距離は正の数値で指定してください。".into());
+                }
+                self.command_input.clear();
+                return;
+            }
+        }
         let parts: Vec<&str> = raw.split_whitespace().collect();
         match parts[0].to_uppercase().as_str() {
             "L" => { self.tool = ToolMode::Line; self.pending_point = None; }
@@ -546,13 +603,9 @@ impl CadApp {
                 self.tool = ToolMode::Fillet;
                 self.fillet_first = None;
             }
-            "O" => {
-                if let Some(d) = parts.get(1).and_then(|s| s.parse::<f64>().ok()) {
-                    self.offset_dist = d;
-                    self.do_offset_selected(d);
-                } else {
-                    self.tool = ToolMode::Offset;
-                }
+            "O" | "OFFSET" => {
+                let d = parts.get(1).and_then(|s| s.parse::<f64>().ok());
+                self.start_offset(d);
             }
             "CLEAR" => {
                 self.push_undo();
@@ -577,6 +630,14 @@ impl CadApp {
             rect.left() + self.pan.x + (p.x as f32) * self.zoom,
             rect.top() + self.pan.y - (p.y as f32) * self.zoom,
         )
+    }
+}
+
+fn trim_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v}")
     }
 }
 
@@ -906,10 +967,15 @@ impl eframe::App for CadApp {
                     ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension),
                 ] {
                     if tool_button(ui, self.tool == mode, label, key, icon).clicked() {
-                        self.tool = mode;
-                        self.pending_point = None;
-                        self.fillet_first = None;
-                        self.dim_points.clear();
+                        if mode == ToolMode::Offset {
+                            self.start_offset(None);
+                        } else {
+                            self.tool = mode;
+                            self.pending_point = None;
+                            self.fillet_first = None;
+                            self.dim_points.clear();
+                            self.offset_target = None;
+                        }
                     }
                 }
                 ui.separator();
@@ -981,26 +1047,63 @@ impl eframe::App for CadApp {
 
             ui.separator();
             ui.heading("部品（中心に吸着）");
-            for (idx, p) in self.parts.iter().enumerate() {
-                if ui.selectable_label(self.selected_part == idx, &p.name).clicked() {
-                    self.selected_part = idx;
-                    self.tool = ToolMode::InsertPart;
+            ui.label("部品名をクリックで配置モード。Shift+クリックで複数選択できます。");
+            let mut delete_part: Option<usize> = None;
+            for (idx, part) in self.parts.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(self.selected_part == idx, &part.name).clicked() {
+                        self.selected_part = idx;
+                        self.tool = ToolMode::InsertPart;
+                    }
+                    ui.label(format!("{}件", part.entities.len()));
+                    if ui.button("削除").clicked() {
+                        delete_part = Some(idx);
+                    }
+                });
+            }
+            if self.parts.is_empty() {
+                ui.label("登録部品はありません。");
+            }
+            if let Some(idx) = delete_part {
+                self.push_undo();
+                let removed = self.parts.remove(idx);
+                if self.selected_part >= self.parts.len() {
+                    self.selected_part = self.parts.len().saturating_sub(1);
                 }
+                if self.parts.is_empty() && self.tool == ToolMode::InsertPart {
+                    self.tool = ToolMode::Select;
+                }
+                self.cmd_log.push(format!("部品「{}」を削除しました（Ctrl+Zで戻せます）。", removed.name));
             }
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.part_name_input);
-                if ui.button("選択を登録").clicked() && !self.selected_ids.is_empty() {
-                    let base = self.entities.iter().find(|e| self.selected_ids.contains(&e.id)).cloned();
-                    let anchor = base.map(|e| match e.kind {
-                        EntityKind::Circle { center, .. } => center,
-                        EntityKind::Line { start, .. } => start,
-                        EntityKind::XLine { origin, .. } => origin,
-                        EntityKind::Arc { center, .. } => center,
-                        EntityKind::Dimension { start, .. } => start,
-                    }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
-                    let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
-                    self.parts.push(PartDef { name: self.part_name_input.clone(), anchor, entities: ents });
-                    self.cmd_log.push(format!("部品「{}」を登録しました。", self.part_name_input));
+                if ui.button("選択を部品登録").clicked() {
+                    if self.selected_ids.is_empty() {
+                        self.cmd_log.push("部品登録する要素を先に選択してください。".into());
+                    } else if self.part_name_input.trim().is_empty() {
+                        self.cmd_log.push("部品名を入力してください。".into());
+                    } else {
+                        let name = self.part_name_input.trim().to_string();
+                        let base = self.entities.iter().find(|e| self.selected_ids.contains(&e.id)).cloned();
+                        let anchor = base.map(|e| match e.kind {
+                            EntityKind::Circle { center, .. } => center,
+                            EntityKind::Line { start, .. } => start,
+                            EntityKind::XLine { origin, .. } => origin,
+                            EntityKind::Arc { center, .. } => center,
+                            EntityKind::Dimension { start, .. } => start,
+                        }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
+                        let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+                        self.push_undo();
+                        if let Some(existing) = self.parts.iter_mut().find(|part| part.name == name) {
+                            existing.anchor = anchor;
+                            existing.entities = ents;
+                            self.cmd_log.push(format!("部品「{name}」を上書き登録しました。"));
+                        } else {
+                            self.parts.push(PartDef { name: name.clone(), anchor, entities: ents });
+                            self.selected_part = self.parts.len() - 1;
+                            self.cmd_log.push(format!("部品「{name}」を登録しました。"));
+                        }
+                    }
                 }
             });
         });
@@ -1008,8 +1111,12 @@ impl eframe::App for CadApp {
         egui::SidePanel::right("props_panel").min_width(210.0).show(ctx, |ui| {
             ui.heading("設定");
             ui.add(egui::DragValue::new(&mut self.offset_dist).prefix("オフセット距離: ").speed(0.5));
-            if ui.button("オフセット実行").clicked() {
-                self.do_offset_selected(self.offset_dist);
+            if self.tool == ToolMode::Offset {
+                ui.label(match self.offset_stage {
+                    OffsetStage::Distance => "距離を入力してEnter",
+                    OffsetStage::Object => "オブジェクトをクリック",
+                    OffsetStage::Side => "オフセットする側の点を指定",
+                });
             }
             ui.add(egui::DragValue::new(&mut self.fillet_radius).prefix("フィレット半径: ").speed(0.5));
             ui.separator();
@@ -1083,10 +1190,15 @@ impl eframe::App for CadApp {
                 egui::pos2(button_rect.left() - 6.0, row_rect.top() + 26.0),
             );
             ui.put(label_rect, egui::Label::new("コマンド:"));
+            let _ = &label_rect;
             let resp = ui.put(
                 edit_rect,
                 egui::TextEdit::singleline(&mut self.command_input).desired_width(edit_rect.width()),
             );
+            if self.focus_command {
+                resp.request_focus();
+                self.focus_command = false;
+            }
             if resp.has_focus() {
                 if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.cmd_history.is_empty() {
                     let next = self.history_idx.map(|i| i.saturating_sub(1)).unwrap_or(self.cmd_history.len() - 1);
@@ -1149,7 +1261,7 @@ impl eframe::App for CadApp {
                 self.tool = ToolMode::Select;
             }
 
-            if response.clicked_by(egui::PointerButton::Primary) && !shift_down {
+            if response.clicked_by(egui::PointerButton::Primary) && (!shift_down || self.tool == ToolMode::Select) {
                 if let Some(pt) = hover_world {
                     match self.tool {
                         ToolMode::Select => {
@@ -1162,7 +1274,17 @@ impl eframe::App for CadApp {
                                 }
                                 _ => false,
                             }).map(|e| e.id.clone());
-                            self.selected_ids = hit.into_iter().collect();
+                            if shift_down {
+                                if let Some(id) = hit {
+                                    if let Some(pos) = self.selected_ids.iter().position(|x| x == &id) {
+                                        self.selected_ids.remove(pos);
+                                    } else {
+                                        self.selected_ids.push(id);
+                                    }
+                                }
+                            } else {
+                                self.selected_ids = hit.into_iter().collect();
+                            }
                         }
                         ToolMode::Line => {
                             if let Some(p1) = self.pending_point {
@@ -1201,16 +1323,63 @@ impl eframe::App for CadApp {
                                 self.pending_point = Some(pt);
                             }
                         }
-                        ToolMode::Offset => {
-                            let hit = self.entities.iter().find(|e| match &e.kind {
-                                EntityKind::Line { start, end } => dist_to_segment(pt, *start, *end) <= snap_tol,
-                                _ => false,
-                            }).map(|e| e.id.clone());
-                            if let Some(id) = hit {
-                                self.selected_ids = vec![id];
-                                self.do_offset_selected(self.offset_dist);
+                        ToolMode::Offset => match self.offset_stage {
+                            OffsetStage::Distance => {
+                                self.cmd_log.push("先にオフセット距離を入力してEnterを押してください。".into());
+                                self.focus_command = true;
                             }
-                        }
+                            OffsetStage::Object => {
+                                let hit = self.entities.iter().find(|e| match &e.kind {
+                                    EntityKind::Line { start, end } => dist_to_segment(pt, *start, *end) <= snap_tol,
+                                    EntityKind::Circle { center, radius } => {
+                                        ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol
+                                    }
+                                    EntityKind::Arc { center, radius, .. } => {
+                                        ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol
+                                    }
+                                    EntityKind::XLine { origin, dir } => {
+                                        let len = dir.x.hypot(dir.y).max(1e-9);
+                                        ((-dir.y / len) * (pt.x - origin.x) + (dir.x / len) * (pt.y - origin.y)).abs() <= snap_tol
+                                    }
+                                    EntityKind::Dimension { .. } => false,
+                                }).map(|e| e.id.clone());
+                                if let Some(id) = hit {
+                                    self.selected_ids = vec![id.clone()];
+                                    self.offset_target = Some(id);
+                                    self.offset_stage = OffsetStage::Side;
+                                    self.cmd_log.push("オフセットする側の点を指定してください。".into());
+                                }
+                            }
+                            OffsetStage::Side => {
+                                if let Some(target_id) = self.offset_target.clone() {
+                                    if let Some(src) = self.entities.iter().find(|e| e.id == target_id).cloned() {
+                                        match self.offset_kind_toward(&src, pt) {
+                                            Some(kind) => {
+                                                self.push_undo();
+                                                let id = self.next_entity_id();
+                                                self.entities.push(Entity {
+                                                    id,
+                                                    layer: src.layer.clone(),
+                                                    color_override: src.color_override,
+                                                    linetype_override: src.linetype_override,
+                                                    locked: false,
+                                                    kind,
+                                                });
+                                                self.cmd_log.push(
+                                                    "オフセットしました。次のオブジェクトを選択してください（Escで終了）。".into(),
+                                                );
+                                            }
+                                            None => {
+                                                self.cmd_log.push("その側へはオフセットできません。".into());
+                                            }
+                                        }
+                                    }
+                                }
+                                self.offset_target = None;
+                                self.selected_ids.clear();
+                                self.offset_stage = OffsetStage::Object;
+                            }
+                        },
                         ToolMode::Trim => {
                             let hit = self.entities.iter().position(|e| {
                                 !e.locked && !self.layer_locked(&e.layer) && matches!(e.kind, EntityKind::Line { start, end } if dist_to_segment(pt, start, end) <= snap_tol)
@@ -1431,6 +1600,41 @@ impl eframe::App for CadApp {
                 }
             }
 
+            if self.tool == ToolMode::Offset && self.offset_stage == OffsetStage::Side {
+                if let (Some(target_id), Some(hw)) = (self.offset_target.clone(), hover_world) {
+                    if let Some(src) = self.entities.iter().find(|e| e.id == target_id).cloned() {
+                        if let Some(kind) = self.offset_kind_toward(&src, hw) {
+                            let preview = egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_BLUE);
+                            match kind {
+                                EntityKind::Line { start, end } => {
+                                    painter.line_segment([self.to_screen(rect, start), self.to_screen(rect, end)], preview);
+                                }
+                                EntityKind::Circle { center, radius } => {
+                                    painter.circle_stroke(self.to_screen(rect, center), radius as f32 * self.zoom, preview);
+                                }
+                                EntityKind::Arc { center, radius, start_angle, end_angle } => {
+                                    let mut pts = Vec::new();
+                                    for i in 0..=32 {
+                                        let a = start_angle + (end_angle - start_angle) * (i as f64 / 32.0);
+                                        pts.push(self.to_screen(rect, Vec2 { x: center.x + a.cos() * radius, y: center.y + a.sin() * radius }));
+                                    }
+                                    painter.add(egui::Shape::line(pts, preview));
+                                }
+                                EntityKind::XLine { origin, dir } => {
+                                    let len = dir.x.hypot(dir.y).max(1e-9);
+                                    let a = Vec2 { x: origin.x - dir.x / len * 5000.0, y: origin.y - dir.y / len * 5000.0 };
+                                    let b = Vec2 { x: origin.x + dir.x / len * 5000.0, y: origin.y + dir.y / len * 5000.0 };
+                                    if let Some((a, b)) = clip_segment_to_rect(self.to_screen(rect, a), self.to_screen(rect, b), rect) {
+                                        painter.line_segment([a, b], preview);
+                                    }
+                                }
+                                EntityKind::Dimension { .. } => {}
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some((tag, sp)) = self.active_snap {
                 let s = self.to_screen(rect, sp);
                 painter.rect_stroke(egui::Rect::from_center_size(s, egui::vec2(14.0, 14.0)), 2.0, egui::Stroke::new(2.0, egui::Color32::YELLOW));
@@ -1448,7 +1652,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v0.6（保存・DXF・寸法・線種）",
+        "Manual-CAD v0.8（部品登録・削除／オフセット）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
