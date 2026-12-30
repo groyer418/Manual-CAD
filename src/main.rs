@@ -2163,6 +2163,25 @@ impl eframe::App for CadApp {
                             ui.checkbox(&mut l.visible, "表示");
                             ui.checkbox(&mut l.locked, "ロック");
                         }
+                        if ui.add_sized([118.0, 26.0], egui::Button::new("選択をこの画層へ")).clicked() {
+                            if self.selected_ids.is_empty() {
+                                self.cmd_log.push("画層変更: 先に要素を選択してください。".into());
+                            } else {
+                                self.push_undo();
+                                let target = self.active_layer.clone();
+                                let selected = self.selected_ids.clone();
+                                let mut n = 0usize;
+                                for e in &mut self.entities {
+                                    if selected.contains(&e.id) && !e.locked {
+                                        e.layer = target.clone();
+                                        e.color_override = None;
+                                        e.linetype_override = None;
+                                        n += 1;
+                                    }
+                                }
+                                self.cmd_log.push(format!("選択{}件を画層「{}」へ移しました（色・線種は画層に従います）。", n, layer_display_name(&target)));
+                            }
+                        }
                     });
                     ui.horizontal(|ui| {
                         let active_name2 = self.active_layer.clone();
@@ -3118,7 +3137,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.6（DXF互換）",
+        "Manual-CAD v1.7（画層変更）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
