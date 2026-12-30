@@ -121,21 +121,14 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
 
     w.pair(0, "TABLE");
     w.pair(2, "LAYER");
-    let has_zero = layers.iter().any(|l| l.name == "0");
-    w.i(70, layers.len() as i32 + if has_zero { 0 } else { 1 });
-    if !has_zero {
-        w.pair(0, "LAYER");
-        w.pair(2, "0");
-        w.i(70, 0);
-        w.i(62, 7);
-        w.pair(6, "CONTINUOUS");
-    }
+    w.i(70, layers.len() as i32);
     for l in layers {
         w.pair(0, "LAYER");
         w.pair(2, &l.name);
         w.i(70, if l.locked { 4 } else { 0 });
         let aci = rgb_to_aci(l.color);
         w.i(62, if l.visible { aci } else { -aci });
+        w.i(420, pack_true_color(l.color)); // 正確な色（対応CADと本ソフトが読む、非対応は無視）
         w.pair(6, linetype_name(l.linetype));
     }
     w.pair(0, "ENDTAB");
@@ -168,7 +161,10 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
         let common = |w: &mut DxfWriter| {
             w.pair(8, &e.layer);
             match e.color_override {
-                Some(rgb) => w.i(62, rgb_to_aci(rgb)),
+                Some(rgb) => {
+                    w.i(62, rgb_to_aci(rgb));
+                    w.i(420, pack_true_color(rgb));
+                }
                 None => w.i(62, 256), // BYLAYER
             }
             match e.linetype_override {
@@ -205,6 +201,16 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
                 w.f(40, *radius);
                 w.f(50, start_angle.to_degrees());
                 w.f(51, end_angle.to_degrees());
+            }
+            EntityKind::Text { pos, height, text } => {
+                w.pair(0, "TEXT");
+                common(&mut w);
+                w.f(10, pos.x); w.f(20, pos.y); w.f(30, 0.0);
+                w.f(40, *height);
+                w.pair(1, text);
+                w.pair(7, "STANDARD");
+                w.i(72, 1);
+                w.f(11, pos.x); w.f(21, pos.y); w.f(31, 0.0);
             }
             EntityKind::Dimension { start, end, offset, .. } => {
                 // DIMENSIONはブロック参照必須で他CADが開けない原因になるため分解する
@@ -318,11 +324,14 @@ pub fn parse_dxf(text: &str) -> Result<(Vec<LayerDef>, Vec<Entity>), String> {
             }
         } else if section == "ENTITIES" {
             let layer = get_s(fields, 8).unwrap_or("0").to_string();
-            let color_override = match get_i(fields, 420) {
-                Some(v) => Some(unpack_true_color(v)),
-                None => match get_i(fields, 62) {
-                    Some(c) if c != 256 && c != 0 => Some(aci_to_rgb(c)),
-                    _ => None,
+            let color_override = match get_i(fields, 62) {
+                Some(c) if c == 256 || c == 0 => None, // BYLAYER/BYBLOCK: 420があっても画層色に従う
+                _ => match get_i(fields, 420) {
+                    Some(v) => Some(unpack_true_color(v)),
+                    None => match get_i(fields, 62) {
+                        Some(c) => Some(aci_to_rgb(c)),
+                        None => None,
+                    },
                 },
             };
             let linetype_override = match get_s(fields, 6) {
@@ -388,6 +397,13 @@ pub fn parse_dxf(text: &str) -> Result<(Vec<LayerDef>, Vec<Entity>), String> {
                         push(EntityKind::Dimension { start, end, offset, text_offset: None }, &mut entities);
                     }
                 }
+                "TEXT" | "MTEXT" => {
+                    if let (Some(x), Some(y), Some(txt)) = (get_f(fields, 10), get_f(fields, 20), get_s(fields, 1)) {
+                        if !txt.trim().is_empty() {
+                            push(EntityKind::Text { pos: Vec2 { x, y }, height: get_f(fields, 40).unwrap_or(3.5), text: txt.to_string() }, &mut entities);
+                        }
+                    }
+                }
                 "LWPOLYLINE" => {
                     let mut pts: Vec<Vec2> = Vec::new();
                     let mut cur: Option<f64> = None;
@@ -416,6 +432,10 @@ pub fn parse_dxf(text: &str) -> Result<(Vec<LayerDef>, Vec<Entity>), String> {
         i = j;
     }
 
+    // 使われていない画層0は勝手に残さない
+    if !entities.iter().any(|e| e.layer == "0") {
+        layers.retain(|l| l.name != "0");
+    }
     // 要素が使うレイヤーが表に無ければ補う
     for e in &entities {
         if !layers.iter().any(|l| l.name == e.layer) {
@@ -481,11 +501,12 @@ mod tests {
             std::fs::write(path, &text).unwrap();
         }
         let (layers2, entities2) = parse_dxf(&text).unwrap();
-                        assert_eq!(layers2.len(), 3); // 画層0を含む
-        assert_eq!(layers2[1].name, "OUTLINE");
-        assert_eq!(layers2[2].linetype, LineType::Center);
-        assert_eq!(entities2.len(), 5); // 寸法は線分3件に分解（TEXTは読込対象外）
-        assert!(entities2[0].color_override.is_some()); // ACI近似色
+                        assert_eq!(layers2.len(), 2); // 画層0は追加しない
+        assert_eq!(layers2[0].name, "OUTLINE");
+        assert_eq!(layers2[0].color, [120, 255, 160]); // 420で正確に保持
+        assert_eq!(layers2[1].linetype, LineType::Center);
+        assert_eq!(entities2.len(), 6); // 寸法は線分3件＋文字に分解
+        assert_eq!(entities2[0].color_override, Some([255, 200, 40]));
         assert_eq!(entities2[0].linetype_override, Some(LineType::Dashed));
         assert!(text.contains("AC1009"));
     }

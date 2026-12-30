@@ -4,9 +4,15 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v1.9 画面](docs/Manual-CAD-v1.9-ss.png)
+![Manual-CAD v1.10 画面](docs/Manual-CAD-v1.10-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v1.9.exe](releases/Manual-CAD-v1.9.exe)
+ビルド済みEXE: [Manual-CAD-v1.10.exe](releases/Manual-CAD-v1.10.exe)
+
+## v1.10
+
+- DXF再読込で色が正確に復元（TrueColor併記）
+- DXFの文字（寸法数字）を読み込んで表示
+- 画層0を勝手に追加しない
 
 ## v1.9
 

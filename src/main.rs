@@ -81,6 +81,7 @@ pub enum EntityKind {
         #[serde(default)]
         text_offset: Option<Vec2>,
     },
+    Text { pos: Vec2, height: f64, text: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,6 +538,7 @@ impl CadApp {
                     check("端点", *start);
                     check("端点", *end);
                 }
+                EntityKind::Text { .. } => {}
             }
         }
         best.map(|(t, p, _)| (t, p))
@@ -629,7 +631,7 @@ impl CadApp {
                 }
                 Some(EntityKind::Arc { center: *center, radius: r, start_angle: *start_angle, end_angle: *end_angle })
             }
-            EntityKind::Dimension { .. } => None,
+            EntityKind::Dimension { .. } | EntityKind::Text { .. } => None,
         }
     }
 
@@ -1020,6 +1022,7 @@ impl CadApp {
                 offset: if flip_arc { -*offset } else { *offset },
                 text_offset: *text_offset,
             },
+            EntityKind::Text { pos, height, text } => EntityKind::Text { pos: map(*pos), height: *height, text: text.clone() },
         };
         Entity {
             id: self.next_entity_id(),
@@ -1604,6 +1607,10 @@ fn entity_bbox(e: &Entity) -> Option<(Vec2, Vec2)> {
         EntityKind::Dimension { start, end, .. } => Some((
             Vec2 { x: start.x.min(end.x), y: start.y.min(end.y) },
             Vec2 { x: start.x.max(end.x), y: start.y.max(end.y) },
+        )),
+        EntityKind::Text { pos, height, text } => Some((
+            Vec2 { x: pos.x - text.len() as f64 * height * 0.3, y: pos.y - height * 0.5 },
+            Vec2 { x: pos.x + text.len() as f64 * height * 0.3, y: pos.y + height * 0.5 },
         )),
         EntityKind::XLine { .. } => None,
     }
@@ -2505,6 +2512,7 @@ impl eframe::App for CadApp {
                         EntityKind::XLine { origin, .. } => origin,
                         EntityKind::Arc { center, .. } => center,
                         EntityKind::Dimension { start, .. } => start,
+                        EntityKind::Text { pos, .. } => pos,
                     }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
                     let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
                     self.push_undo();
@@ -2821,7 +2829,7 @@ impl eframe::App for CadApp {
                                         let len = dir.x.hypot(dir.y).max(1e-9);
                                         ((-dir.y / len) * (pt.x - origin.x) + (dir.x / len) * (pt.y - origin.y)).abs() <= snap_tol
                                     }
-                                    EntityKind::Dimension { .. } => false,
+                                    EntityKind::Dimension { .. } | EntityKind::Text { .. } => false,
                                 }).map(|e| e.id.clone());
                                 if let Some(id) = hit {
                                     self.selected_ids = vec![id.clone()];
@@ -3089,6 +3097,15 @@ impl eframe::App for CadApp {
                         }
                         draw_pattern_polyline(&painter, &pts, linetype, stroke);
                     }
+                    EntityKind::Text { pos, height, text } => {
+                        painter.text(
+                            self.to_screen(rect, *pos),
+                            egui::Align2::CENTER_CENTER,
+                            text,
+                            egui::FontId::proportional((*height as f32 * self.zoom).clamp(8.0, 64.0)),
+                            color,
+                        );
+                    }
                     EntityKind::Dimension { start, end, offset, text_offset } => {
                         let (da, db) = dimension_line_points(*start, *end, *offset);
                         let a = self.to_screen(rect, da);
@@ -3204,7 +3221,7 @@ impl eframe::App for CadApp {
                                         painter.line_segment([a, b], preview);
                                     }
                                 }
-                                EntityKind::Dimension { .. } => {}
+                                EntityKind::Dimension { .. } | EntityKind::Text { .. } => {}
                             }
                         }
                     }
@@ -3265,7 +3282,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.9（円の半径入力）",
+        "Manual-CAD v1.10（DXF色保持）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
