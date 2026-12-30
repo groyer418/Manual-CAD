@@ -4,9 +4,9 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v1.19 画面](docs/Manual-CAD-v1.20-ss.png)
+![Manual-CAD v1.19 画面](docs/Manual-CAD-v1.21-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v1.20.exe](releases/Manual-CAD-v1.20.exe)
+ビルド済みEXE: [Manual-CAD-v1.21.exe](releases/Manual-CAD-v1.21.exe)
 
 ## v1.19
 
@@ -204,3 +204,6 @@ cargo zigbuild --release --target x86_64-pc-windows-gnu
 ## v1.20
 - 既定保存をJSONに変更、DXFは別保存
 - AI図面JSONの形式厳守指示と形式ゆれ吸収
+
+## v1.21
+- カーソル中心ズーム、中心表示ボタン

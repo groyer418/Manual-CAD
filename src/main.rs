@@ -1817,7 +1817,7 @@ impl CadApp {
                     self.cmd_log.push(format!("中心長方形 {}×{}。中心をクリックしてください。", trim_num(nums[0]), trim_num(nums[1])));
                 }
             }
-            "ZE" | "ZOOM" => { let r = self.canvas_rect; self.zoom_extents(r); }
+            "ZE" | "ZOOM" | "CENTER" => { let r = self.canvas_rect; self.zoom_extents(r); }
             "U" | "UNDO" => self.undo(),
             "MI" | "MIRROR" => self.activate_tool(ToolMode::Mirror),
             "PS" => self.activate_tool(ToolMode::PointSym),
@@ -2852,6 +2852,10 @@ impl eframe::App for CadApp {
                             let r = self.canvas_rect;
                             self.zoom_extents(r);
                         }
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("中心表示")).clicked() {
+                            let r = self.canvas_rect;
+                            self.zoom_extents(r);
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.add_sized([76.0, 26.0], egui::DragValue::new(&mut self.array_cols).prefix("列: ").range(1..=50));
@@ -3256,8 +3260,17 @@ impl eframe::App for CadApp {
             }
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
+                // カーソル位置を中心にズームし、図面がずれないようにする
                 let factor = if scroll > 0.0 { 1.1 } else { 0.9 };
-                self.zoom = (self.zoom * factor).clamp(0.4, 40.0);
+                let new_zoom = (self.zoom * factor).clamp(0.4, 40.0);
+                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    let before = self.to_world(rect, pos);
+                    self.zoom = new_zoom;
+                    let after_screen = self.to_screen(rect, before);
+                    self.pan += pos - after_screen;
+                } else {
+                    self.zoom = new_zoom;
+                }
             }
 
             let pointer_pos = ui.input(|i| i.pointer.hover_pos());
@@ -4117,7 +4130,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.20",
+        "Manual-CAD v1.21",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
