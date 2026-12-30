@@ -3118,7 +3118,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.5（寸法文字ドラッグ）",
+        "Manual-CAD v1.6（DXF互換）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

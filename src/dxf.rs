@@ -96,17 +96,20 @@ impl DxfWriter {
 }
 
 pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
+    // 互換性優先でR12形式（AC1009）で書く。
+    // R2000形式はハンドル・サブクラス・BLOCK/DIMSTYLE等の必須要素が多く、
+    // 欠けると他CAD（Jw_cad等）が開けない。R12なら最小構成で確実に開ける。
+    // 代償: TrueColor(420)は書けずACI近似色になる。寸法は線分＋文字に分解する。
     let mut w = DxfWriter { out: String::new() };
-    // HEADER
     w.pair(0, "SECTION");
     w.pair(2, "HEADER");
     w.pair(9, "$ACADVER");
-    w.pair(1, "AC1015");
+    w.pair(1, "AC1009");
     w.pair(9, "$INSUNITS");
     w.i(70, 4); // mm
     w.pair(0, "ENDSEC");
 
-    // TABLES: LTYPE + LAYER
+    // TABLES: LTYPE + LAYER + STYLE
     w.pair(0, "SECTION");
     w.pair(2, "TABLES");
     w.pair(0, "TABLE");
@@ -116,7 +119,14 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
         w.pair(0, "LTYPE");
         w.pair(2, linetype_name(lt));
         w.i(70, 0);
-        w.pair(3, lt.label());
+        w.pair(3, match lt {
+            LineType::Solid => "Solid line",
+            LineType::Dashed => "Dashed __ __ __",
+            LineType::Center => "Center ____ _ ____",
+            LineType::Phantom => "Phantom ____ _ _ ____",
+            LineType::Dotted => "Dot . . . .",
+            LineType::LongDashed => "Long dash ______ __",
+        });
         w.i(72, 65);
         let pattern: &[f64] = match lt {
             LineType::Solid => &[],
@@ -136,17 +146,44 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
 
     w.pair(0, "TABLE");
     w.pair(2, "LAYER");
-    w.i(70, layers.len() as i32);
+    let has_zero = layers.iter().any(|l| l.name == "0");
+    w.i(70, layers.len() as i32 + if has_zero { 0 } else { 1 });
+    if !has_zero {
+        w.pair(0, "LAYER");
+        w.pair(2, "0");
+        w.i(70, 0);
+        w.i(62, 7);
+        w.pair(6, "CONTINUOUS");
+    }
     for l in layers {
         w.pair(0, "LAYER");
         w.pair(2, &l.name);
         w.i(70, if l.locked { 4 } else { 0 });
         let aci = rgb_to_aci(l.color);
         w.i(62, if l.visible { aci } else { -aci });
-        w.i(420, pack_true_color(l.color));
         w.pair(6, linetype_name(l.linetype));
     }
     w.pair(0, "ENDTAB");
+
+    w.pair(0, "TABLE");
+    w.pair(2, "STYLE");
+    w.i(70, 1);
+    w.pair(0, "STYLE");
+    w.pair(2, "STANDARD");
+    w.i(70, 0);
+    w.f(40, 0.0);
+    w.f(41, 1.0);
+    w.f(50, 0.0);
+    w.i(71, 0);
+    w.f(42, 2.5);
+    w.pair(3, "txt");
+    w.pair(4, "");
+    w.pair(0, "ENDTAB");
+    w.pair(0, "ENDSEC");
+
+    // BLOCKS（空でも必須）
+    w.pair(0, "SECTION");
+    w.pair(2, "BLOCKS");
     w.pair(0, "ENDSEC");
 
     // ENTITIES
@@ -156,10 +193,7 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
         let common = |w: &mut DxfWriter| {
             w.pair(8, &e.layer);
             match e.color_override {
-                Some(rgb) => {
-                    w.i(62, rgb_to_aci(rgb));
-                    w.i(420, pack_true_color(rgb));
-                }
+                Some(rgb) => w.i(62, rgb_to_aci(rgb)),
                 None => w.i(62, 256), // BYLAYER
             }
             match e.linetype_override {
@@ -167,72 +201,61 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
                 None => w.pair(6, "BYLAYER"),
             }
         };
+        let line = |w: &mut DxfWriter, a: Vec2, b: Vec2| {
+            w.pair(0, "LINE");
+            common(w);
+            w.f(10, a.x); w.f(20, a.y); w.f(30, 0.0);
+            w.f(11, b.x); w.f(21, b.y); w.f(31, 0.0);
+        };
         match &e.kind {
-            EntityKind::Line { start, end } => {
-                w.pair(0, "LINE");
-                common(&mut w);
-                w.f(10, start.x);
-                w.f(20, start.y);
-                w.f(30, 0.0);
-                w.f(11, end.x);
-                w.f(21, end.y);
-                w.f(31, 0.0);
-            }
+            EntityKind::Line { start, end } => line(&mut w, *start, *end),
             EntityKind::XLine { origin, dir } => {
+                // XLINEはR13以降のため、長い線分として書く
                 let len = dir.x.hypot(dir.y).max(1e-9);
-                w.pair(0, "XLINE");
-                common(&mut w);
-                w.f(10, origin.x);
-                w.f(20, origin.y);
-                w.f(30, 0.0);
-                w.f(11, dir.x / len);
-                w.f(21, dir.y / len);
-                w.f(31, 0.0);
+                let (ux, uy) = (dir.x / len, dir.y / len);
+                line(&mut w,
+                    Vec2 { x: origin.x - ux * 10000.0, y: origin.y - uy * 10000.0 },
+                    Vec2 { x: origin.x + ux * 10000.0, y: origin.y + uy * 10000.0 });
             }
             EntityKind::Circle { center, radius } => {
                 w.pair(0, "CIRCLE");
                 common(&mut w);
-                w.f(10, center.x);
-                w.f(20, center.y);
-                w.f(30, 0.0);
+                w.f(10, center.x); w.f(20, center.y); w.f(30, 0.0);
                 w.f(40, *radius);
             }
             EntityKind::Arc { center, radius, start_angle, end_angle } => {
                 w.pair(0, "ARC");
                 common(&mut w);
-                w.f(10, center.x);
-                w.f(20, center.y);
-                w.f(30, 0.0);
+                w.f(10, center.x); w.f(20, center.y); w.f(30, 0.0);
                 w.f(40, *radius);
                 w.f(50, start_angle.to_degrees());
                 w.f(51, end_angle.to_degrees());
             }
             EntityKind::Dimension { start, end, offset, .. } => {
+                // DIMENSIONはブロック参照必須で他CADが開けない原因になるため分解する
                 let (da, db) = crate::dimension_line_points(*start, *end, *offset);
                 let dist = (end.x - start.x).hypot(end.y - start.y);
-                w.pair(0, "DIMENSION");
+                line(&mut w, *start, da);
+                line(&mut w, *end, db);
+                line(&mut w, da, db);
+                w.pair(0, "TEXT");
                 common(&mut w);
-                w.pair(2, "");
-                w.f(10, da.x);
-                w.f(20, da.y);
+                w.f(10, (da.x + db.x) * 0.5);
+                w.f(20, (da.y + db.y) * 0.5);
                 w.f(30, 0.0);
+                w.f(40, 3.5);
+                w.pair(1, &format!("{dist:.1}"));
+                w.pair(7, "STANDARD");
+                w.i(72, 1);
                 w.f(11, (da.x + db.x) * 0.5);
                 w.f(21, (da.y + db.y) * 0.5);
                 w.f(31, 0.0);
-                w.i(70, 0);
-                w.pair(1, &format!("{dist:.1}"));
-                w.f(13, start.x);
-                w.f(23, start.y);
-                w.f(33, 0.0);
-                w.f(14, end.x);
-                w.f(24, end.y);
-                w.f(34, 0.0);
             }
         }
     }
     w.pair(0, "ENDSEC");
     w.pair(0, "EOF");
-    w.out
+    w.out.replace('\n', "\r\n")
 }
 
 // ---------- 読み込み ----------
@@ -475,17 +498,20 @@ mod tests {
                 color_override: None,
                 linetype_override: None,
                 locked: false,
-                kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0 },
+                kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0, text_offset: None },
             },
         ];
         let text = write_dxf(&layers, &entities);
+        if let Ok(path) = std::env::var("DXF_SAMPLE_OUT") {
+            std::fs::write(path, &text).unwrap();
+        }
         let (layers2, entities2) = parse_dxf(&text).unwrap();
-        assert_eq!(layers2.len(), 2);
-        assert_eq!(layers2[0].color, [120, 255, 160]);
-        assert_eq!(layers2[1].linetype, LineType::Center);
-        assert_eq!(entities2.len(), 3);
-        assert_eq!(entities2[0].color_override, Some([255, 200, 40]));
+        assert_eq!(layers2.len(), 3); // 画層0を含む
+        assert_eq!(layers2[1].name, "OUTLINE");
+        assert_eq!(layers2[2].linetype, LineType::Center);
+        assert_eq!(entities2.len(), 5); // 寸法は線分3件に分解（TEXTは読込対象外）
+        assert!(entities2[0].color_override.is_some()); // ACI近似色
         assert_eq!(entities2[0].linetype_override, Some(LineType::Dashed));
-        assert!(matches!(entities2[2].kind, EntityKind::Dimension { offset, .. } if (offset + 15.0).abs() < 0.01));
+        assert!(text.contains("AC1009"));
     }
 }
