@@ -82,6 +82,7 @@ pub enum EntityKind {
         text_offset: Option<Vec2>,
     },
     Text { pos: Vec2, height: f64, text: String },
+    RadiusDim { center: Vec2, point: Vec2 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +134,8 @@ enum ToolMode {
     Extend,
     Join,
     RectCenter,
+    Paste,
+    RadiusDim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +191,8 @@ struct CadApp {
     ai_prompt: String,
     ime_composing: bool,
     last_command: Option<String>,
+    clipboard_entities: Vec<Entity>,
+    clipboard_anchor: Vec2,
     ai_status: String,
     ai_rx: Option<std::sync::mpsc::Receiver<Result<Vec<Entity>, String>>>,
     current_path: Option<std::path::PathBuf>,
@@ -433,6 +438,8 @@ impl Default for CadApp {
             ai_prompt: String::new(),
             ime_composing: false,
             last_command: None,
+            clipboard_entities: Vec::new(),
+            clipboard_anchor: Vec2 { x: 0.0, y: 0.0 },
             ai_status: String::new(),
             ai_rx: None,
             current_path: None,
@@ -500,6 +507,9 @@ impl CadApp {
     fn layer_locked(&self, name: &str) -> bool {
         self.layers.iter().find(|l| l.name == name).map(|l| l.locked).unwrap_or(false)
     }
+    fn layer_visible(&self, name: &str) -> bool {
+        self.layers.iter().find(|l| l.name == name).map_or(true, |l| l.visible)
+    }
 
     fn resolve_color(&self, e: &Entity) -> Option<egui::Color32> {
         let layer = self.layers.iter().find(|l| l.name == e.layer);
@@ -539,8 +549,29 @@ impl CadApp {
                     check("端点", *end);
                     check("中点", Vec2 { x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5 });
                 }
-                EntityKind::Circle { center, .. } | EntityKind::Arc { center, .. } => {
+                EntityKind::Circle { center, radius } => {
                     check("中心", *center);
+                    for q in [
+                        Vec2 { x: center.x + radius, y: center.y },
+                        Vec2 { x: center.x - radius, y: center.y },
+                        Vec2 { x: center.x, y: center.y + radius },
+                        Vec2 { x: center.x, y: center.y - radius },
+                    ] {
+                        check("四半円点", q);
+                    }
+                }
+                EntityKind::Arc { center, radius, start_angle, end_angle } => {
+                    check("中心", *center);
+                    check("端点", Vec2 { x: center.x + radius * start_angle.cos(), y: center.y + radius * start_angle.sin() });
+                    check("端点", Vec2 { x: center.x + radius * end_angle.cos(), y: center.y + radius * end_angle.sin() });
+                    for q in [
+                        Vec2 { x: center.x + radius, y: center.y },
+                        Vec2 { x: center.x - radius, y: center.y },
+                        Vec2 { x: center.x, y: center.y + radius },
+                        Vec2 { x: center.x, y: center.y - radius },
+                    ] {
+                        check("四半円点", q);
+                    }
                 }
                 EntityKind::XLine { origin, .. } => {
                     check("端点", *origin);
@@ -549,7 +580,33 @@ impl CadApp {
                     check("端点", *start);
                     check("端点", *end);
                 }
-                EntityKind::Text { .. } => {}
+                EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => {}
+            }
+        }
+        // 交点（線分同士・線分と円・円同士）
+        let lines: Vec<(Vec2, Vec2)> = self.entities.iter().filter_map(|e| {
+            if let EntityKind::Line { start, end } = &e.kind { Some((*start, *end)) } else { None }
+        }).collect();
+        let circles: Vec<(Vec2, f64)> = self.entities.iter().filter_map(|e| {
+            if let EntityKind::Circle { center, radius } = &e.kind { Some((*center, *radius)) } else { None }
+        }).collect();
+        for i in 0..lines.len() {
+            for j in (i + 1)..lines.len() {
+                if let Some(p) = segment_intersection(lines[i].0, lines[i].1, lines[j].0, lines[j].1) {
+                    check("交点", p);
+                }
+            }
+            for (c, r) in &circles {
+                for p in segment_circle_intersections(lines[i].0, lines[i].1, *c, *r) {
+                    check("交点", p);
+                }
+            }
+        }
+        for i in 0..circles.len() {
+            for j in (i + 1)..circles.len() {
+                for p in circle_circle_intersections(circles[i].0, circles[i].1, circles[j].0, circles[j].1) {
+                    check("交点", p);
+                }
             }
         }
         best.map(|(t, p, _)| (t, p))
@@ -642,7 +699,7 @@ impl CadApp {
                 }
                 Some(EntityKind::Arc { center: *center, radius: r, start_angle: *start_angle, end_angle: *end_angle })
             }
-            EntityKind::Dimension { .. } | EntityKind::Text { .. } => None,
+            EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => None,
         }
     }
 
@@ -1043,6 +1100,7 @@ impl CadApp {
                 text_offset: *text_offset,
             },
             EntityKind::Text { pos, height, text } => EntityKind::Text { pos: map(*pos), height: *height, text: text.clone() },
+            EntityKind::RadiusDim { center, point } => EntityKind::RadiusDim { center: map(*center), point: map(*point) },
         };
         Entity {
             id: self.next_entity_id(),
@@ -1188,79 +1246,95 @@ impl CadApp {
     }
 
     fn generate_outer_dims(&mut self) {
+        // 対象: 選択があれば選択要素、なければ中心線・投影線・隠れ線・寸法を除く図形
+        let use_selection = !self.selected_ids.is_empty();
+        let mut xs: Vec<f64> = Vec::new();
+        let mut ys: Vec<f64> = Vec::new();
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-
         for e in &self.entities {
-            if e.layer == "DIM" {
+            if use_selection {
+                if !self.selected_ids.contains(&e.id) { continue; }
+            } else if matches!(e.layer.as_str(), "DIM" | "CENTER" | "PROJ" | "HIDDEN") {
                 continue;
             }
             match &e.kind {
                 EntityKind::Line { start, end } => {
-                    min_x = min_x.min(start.x).min(end.x);
-                    max_x = max_x.max(start.x).max(end.x);
-                    min_y = min_y.min(start.y).min(end.y);
-                    max_y = max_y.max(start.y).max(end.y);
+                    for q in [start, end] {
+                        xs.push(q.x);
+                        ys.push(q.y);
+                        min_x = min_x.min(q.x); max_x = max_x.max(q.x);
+                        min_y = min_y.min(q.y); max_y = max_y.max(q.y);
+                    }
                 }
-                EntityKind::Circle { center, radius } => {
-                    min_x = min_x.min(center.x - radius);
-                    max_x = max_x.max(center.x + radius);
-                    min_y = min_y.min(center.y - radius);
-                    max_y = max_y.max(center.y + radius);
+                EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. } => {
+                    xs.push(center.x);
+                    ys.push(center.y);
+                    min_x = min_x.min(center.x - radius); max_x = max_x.max(center.x + radius);
+                    min_y = min_y.min(center.y - radius); max_y = max_y.max(center.y + radius);
                 }
                 _ => {}
             }
         }
-
         if !min_x.is_finite() {
-            self.cmd_log.push("AUTODIM: 対象図形がありません。".into());
+            self.cmd_log.push("寸法自動: 対象図形がありません（中心線だけでは寸法は付きません）。".into());
             return;
         }
-
+        let dedupe = |mut v: Vec<f64>, lo: f64, hi: f64| -> Vec<f64> {
+            v.push(lo);
+            v.push(hi);
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut out: Vec<f64> = Vec::new();
+            for x in v {
+                if out.last().map_or(true, |l: &f64| (x - l).abs() > 0.01) {
+                    out.push(x);
+                }
+            }
+            out
+        };
+        let xs = dedupe(xs, min_x, max_x);
+        let ys = dedupe(ys, min_y, max_y);
         self.push_undo();
-        self.entities.retain(|e| {
-            !(e.layer == "DIM" && !e.locked && e.id.starts_with("autodim_"))
-        });
-
-        self.entities.push(Entity {
-            id: "autodim_w".into(),
-            layer: "DIM".into(),
-            color_override: None,
-            linetype_override: None,
-            locked: false,
-            kind: EntityKind::Dimension {
-                start: Vec2 { x: min_x, y: min_y },
-                end: Vec2 { x: max_x, y: min_y },
-                offset: -15.0,
-                text_offset: None,
-            },
-        });
-        self.entities.push(Entity {
-            id: "autodim_h".into(),
-            layer: "DIM".into(),
-            color_override: None,
-            linetype_override: None,
-            locked: false,
-            kind: EntityKind::Dimension {
-                start: Vec2 { x: max_x, y: min_y },
-                end: Vec2 { x: max_x, y: max_y },
-                offset: -15.0,
-                text_offset: None,
-            },
-        });
-        self.cmd_log.push("AUTODIM: 外形の幅・高さ寸法を生成しました。".into());
+        self.entities.retain(|e| !(e.layer == "DIM" && !e.locked && e.id.starts_with("autodim_")));
+        let mut n = 0usize;
+        let mut add_dim = |entities: &mut Vec<Entity>, start: Vec2, end: Vec2, offset: f64, n: &mut usize| {
+            *n += 1;
+            entities.push(Entity {
+                id: format!("autodim_{n}"),
+                layer: "DIM".into(),
+                color_override: None,
+                linetype_override: None,
+                locked: false,
+                kind: EntityKind::Dimension { start, end, offset, text_offset: None },
+            });
+        };
+        // 横: 区間寸法（下段）＋全体寸法（さらに下）
+        if xs.len() >= 2 && xs.len() <= 14 {
+            for w in xs.windows(2) {
+                if w[1] - w[0] > 0.01 {
+                    add_dim(&mut self.entities, Vec2 { x: w[0], y: min_y }, Vec2 { x: w[1], y: min_y }, -15.0, &mut n);
+                }
+            }
+            if xs.len() > 2 {
+                add_dim(&mut self.entities, Vec2 { x: min_x, y: min_y }, Vec2 { x: max_x, y: min_y }, -32.0, &mut n);
+            }
+        }
+        // 縦: 区間寸法（右段）＋全体寸法（さらに右）
+        if ys.len() >= 2 && ys.len() <= 14 {
+            for w in ys.windows(2) {
+                if w[1] - w[0] > 0.01 {
+                    add_dim(&mut self.entities, Vec2 { x: max_x, y: w[0] }, Vec2 { x: max_x, y: w[1] }, -15.0, &mut n);
+                }
+            }
+            if ys.len() > 2 {
+                add_dim(&mut self.entities, Vec2 { x: max_x, y: min_y }, Vec2 { x: max_x, y: max_y }, -32.0, &mut n);
+            }
+        }
+        self.cmd_log.push(format!("寸法自動: {}件の寸法を生成しました（中心線は対象外、選択中は選択要素のみ）。", n));
     }
 
-
-    /// 隠れ線を自動作図する（直方体＋円柱穴の範囲）。
-    /// 選択中: 選択要素（線分・円・円弧）を破線の隠れ線として複写。
-    /// 未選択: 図面を面（ビュー）に分け、投影でそろった面同士で対応を取る。
-    ///   片方の面の円（穴）の両端・内側の縦横線（段差・溝の稜線）を、
-    ///   もう片方の面へ投影した位置に、既存線が無ければ破線で補完する。
-    ///   1面しか無い場合は円から縦横の隠れ線を生成する。
-    /// 前回の自動生成分（autohidden_）は置き換える。Ctrl+Zで戻せる。
     fn generate_hidden_lines(&mut self) {
         if !self.layers.iter().any(|l| l.name == "HIDDEN") {
             self.layers.push(LayerDef { name: "HIDDEN".into(), color: [200, 200, 200], visible: true, locked: false, linetype: LineType::Dashed });
@@ -1362,8 +1436,12 @@ impl CadApp {
                         let x_aligned = x_overlap > 0.5 * (va.max_x - va.min_x).min(vb.max_x - vb.min_x) && y_overlap <= 0.6;
                         let y_aligned = y_overlap > 0.5 * (va.max_y - va.min_y).min(vb.max_y - vb.min_y) && x_overlap <= 0.6;
                         if x_aligned {
-                            let mut xs: Vec<f64> = va.inner_x.clone();
-                            for (c, r) in &va.circles { xs.push(c.x - r); xs.push(c.x + r); }
+                            // 穴（円）由来のみ。対象面に同じ中心の円がある場合はその面では円として見えているので不要
+                            let mut xs: Vec<f64> = Vec::new();
+                            for (c, r) in &va.circles {
+                                if vb.circles.iter().any(|(tc, _)| (tc.x - c.x).abs() <= 0.6) { continue; }
+                                xs.push(c.x - r); xs.push(c.x + r);
+                            }
                             for x in xs {
                                 if x > vb.min_x + 0.6 && x < vb.max_x - 0.6 && !covered_v(x, vb.min_y, vb.max_y) {
                                     cand_v.push((x, vb.min_y, vb.max_y));
@@ -1371,8 +1449,11 @@ impl CadApp {
                             }
                         }
                         if y_aligned {
-                            let mut ys: Vec<f64> = va.inner_y.clone();
-                            for (c, r) in &va.circles { ys.push(c.y - r); ys.push(c.y + r); }
+                            let mut ys: Vec<f64> = Vec::new();
+                            for (c, r) in &va.circles {
+                                if vb.circles.iter().any(|(tc, _)| (tc.y - c.y).abs() <= 0.6) { continue; }
+                                ys.push(c.y - r); ys.push(c.y + r);
+                            }
                             for y in ys {
                                 if y > vb.min_y + 0.6 && y < vb.max_y - 0.6 && !covered_h(y, vb.min_x, vb.max_x) {
                                     cand_h.push((y, vb.min_x, vb.max_x));
@@ -1579,6 +1660,38 @@ impl CadApp {
         }
     }
 
+    fn copy_selected_to_clipboard(&mut self, ctx: &egui::Context) {
+        let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+        if ents.is_empty() {
+            self.cmd_log.push("コピー: 先に要素を選択してください。".into());
+            return;
+        }
+        // 基準点は選択範囲の左下
+        let mut anchor = Vec2 { x: f64::INFINITY, y: f64::INFINITY };
+        for e in &ents {
+            if let Some((a, _)) = entity_bbox(e) {
+                anchor.x = anchor.x.min(a.x);
+                anchor.y = anchor.y.min(a.y);
+            }
+        }
+        if !anchor.x.is_finite() { anchor = Vec2 { x: 0.0, y: 0.0 }; }
+        self.clipboard_anchor = anchor;
+        if let Ok(json) = serde_json::to_string(&ents) {
+            ctx.copy_text(json);
+        }
+        self.cmd_log.push(format!("{}件をコピーしました。Ctrl+Vで貼り付け位置をクリックしてください。", ents.len()));
+        self.clipboard_entities = ents;
+    }
+
+    fn start_paste(&mut self) {
+        if self.clipboard_entities.is_empty() {
+            self.cmd_log.push("貼り付け: 先にCtrl+Cでコピーしてください。".into());
+            return;
+        }
+        self.tool = ToolMode::Paste;
+        self.cmd_log.push("貼り付け: 置きたい位置をクリックしてください（続けて貼れます、Escで終了）。".into());
+    }
+
     fn execute_command(&mut self) {
         let raw = self.command_input.trim().to_string();
         if raw.is_empty() {
@@ -1741,6 +1854,11 @@ impl CadApp {
                 self.cmd_log.push("矩形配列: 要素を選択し、右パネルの列数・行数・間隔を設定して「矩形配列を実行」を押してください。".into());
             }
             "CA" => self.activate_tool(ToolMode::CircularArray),
+            "RDIM" => {
+                self.tool = ToolMode::RadiusDim;
+                self.pending_point = None;
+                self.cmd_log.push("半径寸法: 円をクリックしてください。".into());
+            }
             "DIM" | "D" => {
                 self.tool = ToolMode::Dimension;
                 self.pending_point = None;
@@ -1832,6 +1950,10 @@ fn entity_bbox(e: &Entity) -> Option<(Vec2, Vec2)> {
             Vec2 { x: start.x.min(end.x), y: start.y.min(end.y) },
             Vec2 { x: start.x.max(end.x), y: start.y.max(end.y) },
         )),
+        EntityKind::RadiusDim { center, point } => Some((
+            Vec2 { x: center.x.min(point.x), y: center.y.min(point.y) },
+            Vec2 { x: center.x.max(point.x), y: center.y.max(point.y) },
+        )),
         EntityKind::Text { pos, height, text } => Some((
             Vec2 { x: pos.x - text.len() as f64 * height * 0.3, y: pos.y - height * 0.5 },
             Vec2 { x: pos.x + text.len() as f64 * height * 0.3, y: pos.y + height * 0.5 },
@@ -1868,6 +1990,56 @@ fn line_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Option<Vec2> {
     let px = ((a1.x * a2.y - a1.y * a2.x) * (b1.x - b2.x) - (a1.x - a2.x) * (b1.x * b2.y - b1.y * b2.x)) / denom;
     let py = ((a1.x * a2.y - a1.y * a2.x) * (b1.y - b2.y) - (a1.y - a2.y) * (b1.x * b2.y - b1.y * b2.x)) / denom;
     Some(Vec2 { x: px, y: py })
+}
+
+fn segment_intersection(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2> {
+    let r = Vec2 { x: b.x - a.x, y: b.y - a.y };
+    let s2 = Vec2 { x: d.x - c.x, y: d.y - c.y };
+    let denom = r.x * s2.y - r.y * s2.x;
+    if denom.abs() < 1e-12 { return None; }
+    let t = ((c.x - a.x) * s2.y - (c.y - a.y) * s2.x) / denom;
+    let u = ((c.x - a.x) * r.y - (c.y - a.y) * r.x) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some(Vec2 { x: a.x + r.x * t, y: a.y + r.y * t })
+    } else { None }
+}
+
+fn segment_circle_intersections(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let fx = a.x - c.x;
+    let fy = a.y - c.y;
+    let aa = dx * dx + dy * dy;
+    if aa < 1e-12 { return Vec::new(); }
+    let bb = 2.0 * (fx * dx + fy * dy);
+    let cc = fx * fx + fy * fy - r * r;
+    let disc = bb * bb - 4.0 * aa * cc;
+    if disc < 0.0 { return Vec::new(); }
+    let sq = disc.sqrt();
+    let mut out = Vec::new();
+    for t in [(-bb - sq) / (2.0 * aa), (-bb + sq) / (2.0 * aa)] {
+        if (0.0..=1.0).contains(&t) {
+            out.push(Vec2 { x: a.x + dx * t, y: a.y + dy * t });
+        }
+    }
+    out
+}
+
+fn circle_circle_intersections(c0: Vec2, r0: f64, c1: Vec2, r1: f64) -> Vec<Vec2> {
+    let dx = c1.x - c0.x;
+    let dy = c1.y - c0.y;
+    let d = dx.hypot(dy);
+    if d < 1e-9 || d > r0 + r1 || d < (r0 - r1).abs() { return Vec::new(); }
+    let a = (r0 * r0 - r1 * r1 + d * d) / (2.0 * d);
+    let h2 = r0 * r0 - a * a;
+    if h2 < 0.0 { return Vec::new(); }
+    let h = h2.sqrt();
+    let xm = c0.x + a * dx / d;
+    let ym = c0.y + a * dy / d;
+    vec![
+        Vec2 { x: xm - h * dy / d, y: ym + h * dx / d },
+        Vec2 { x: xm + h * dy / d, y: ym - h * dx / d },
+    ]
 }
 
 fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -2354,6 +2526,21 @@ impl eframe::App for CadApp {
             style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
             style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
         });
+        {
+            let hidden: Vec<String> = self.layers.iter().filter(|l| !l.visible).map(|l| l.name.clone()).collect();
+            if !hidden.is_empty() {
+                let ents = &self.entities;
+                self.selected_ids.retain(|id| ents.iter().find(|e| &e.id == id).map_or(false, |e| !hidden.contains(&e.layer)));
+            }
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) && !self.selected_ids.is_empty()
+            && !self.show_ai_window && !self.show_parts_window && self.radius_edit.is_none() {
+            self.copy_selected_to_clipboard(ctx);
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+            && !self.show_ai_window && !self.show_parts_window && self.radius_edit.is_none() {
+            self.start_paste();
+        }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
             self.undo();
         }
@@ -2412,7 +2599,7 @@ impl eframe::App for CadApp {
                         ("回転", "RO", ToolMode::Rotate, IconKind::Rotate),
                         ("尺度", "SC", ToolMode::Scale, IconKind::Scale),
                     ]),
-                    ("配置系", &[("部品配置", "I", ToolMode::InsertPart, IconKind::Insert), ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension)]),
+                    ("配置系", &[("部品配置", "I", ToolMode::InsertPart, IconKind::Insert), ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension), ("半径寸法", "RDIM", ToolMode::RadiusDim, IconKind::Dimension)]),
                     ("角部系", &[("フィレット", "F", ToolMode::Fillet, IconKind::Fillet), ("面取り", "CHA", ToolMode::Chamfer, IconKind::Chamfer)]),
                 ];
                 let mut menu_anchor: Option<(usize, egui::Rect)> = None;
@@ -2786,6 +2973,7 @@ impl eframe::App for CadApp {
                         EntityKind::Arc { center, .. } => center,
                         EntityKind::Dimension { start, .. } => start,
                         EntityKind::Text { pos, .. } => pos,
+                        EntityKind::RadiusDim { center, .. } => center,
                     }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
                     let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
                     self.push_undo();
@@ -2910,16 +3098,21 @@ impl eframe::App for CadApp {
             }
             if self.tool == ToolMode::Select && !ctrl_down {
                 if response.drag_started_by(egui::PointerButton::Primary) {
-                    if let Some(pos) = response.interact_pointer_pos() {
+                    let press_pos = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+                    if let Some(pos) = press_pos {
                         let hit_dim = self.entities.iter().find(|e| {
-                            if e.locked {
+                            if e.locked || !self.layer_visible(&e.layer) {
                                 return false;
                             }
-                            if let EntityKind::Dimension { start, end, offset, text_offset } = &e.kind {
-                                let tp = self.dimension_text_screen_pos(rect, *start, *end, *offset, *text_offset);
-                                (tp - pos).length() <= 22.0
-                            } else {
-                                false
+                            match &e.kind {
+                                EntityKind::Dimension { start, end, offset, text_offset } => {
+                                    let tp = self.dimension_text_screen_pos(rect, *start, *end, *offset, *text_offset);
+                                    (tp - pos).length() <= 36.0
+                                }
+                                EntityKind::Text { pos: tp, .. } => {
+                                    (self.to_screen(rect, *tp) - pos).length() <= 36.0
+                                }
+                                _ => false,
                             }
                         }).map(|e| e.id.clone());
 
@@ -2941,7 +3134,9 @@ impl eframe::App for CadApp {
                         }
                         let world_pos = self.to_world(rect, pos);
                         if let Some(e) = self.entities.iter_mut().find(|e| e.id == id) {
-                            if let EntityKind::Dimension { start, end, offset, text_offset } = &mut e.kind {
+                            if let EntityKind::Text { pos: tp, .. } = &mut e.kind {
+                                *tp = world_pos;
+                            } else if let EntityKind::Dimension { start, end, offset, text_offset } = &mut e.kind {
                                 let (da, db) = dimension_line_points(*start, *end, *offset);
                                 let mid = Vec2 { x: (da.x + db.x) * 0.5, y: (da.y + db.y) * 0.5 };
                                 *text_offset = Some(Vec2 { x: world_pos.x - mid.x, y: world_pos.y - mid.y });
@@ -2958,6 +3153,7 @@ impl eframe::App for CadApp {
                             let sel = egui::Rect::from_two_pos(start, end);
                             let mut ids = Vec::new();
                             for e in &self.entities {
+                                if !self.layer_visible(&e.layer) { continue; }
                                 if let Some((a, b)) = entity_bbox(e) {
                                     let sa = self.to_screen(rect, a);
                                     let sb = self.to_screen(rect, b);
@@ -3021,13 +3217,24 @@ impl eframe::App for CadApp {
                 if let Some(pt) = hover_world {
                     match self.tool {
                         ToolMode::Select => {
-                            let hit = self.entities.iter().find(|e| match &e.kind {
+                            let hit = self.entities.iter().find(|e| self.layer_visible(&e.layer) && match &e.kind {
                                 EntityKind::Line { start, end } => dist_to_segment(pt, *start, *end) <= snap_tol,
                                 EntityKind::Circle { center, radius } => ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol,
                                 EntityKind::Dimension { start, end, offset, text_offset } => {
                                     let (a, b) = dimension_line_points(*start, *end, *offset);
-                                    dist_to_segment(pt, a, b) <= snap_tol
+                                    if dist_to_segment(pt, a, b) <= snap_tol {
+                                        return true;
+                                    }
+                                    // 寸法文字の上でも選択できる
+                                    let mid = Vec2 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
+                                    let tp = match text_offset {
+                                        Some(off) => Vec2 { x: mid.x + off.x, y: mid.y + off.y },
+                                        None => mid,
+                                    };
+                                    (pt.x - tp.x).hypot(pt.y - tp.y) <= snap_tol * 3.0
                                 }
+                                EntityKind::Text { pos, .. } => (pt.x - pos.x).hypot(pt.y - pos.y) <= snap_tol * 3.0,
+                                EntityKind::RadiusDim { center, point } => dist_to_segment(pt, *center, *point) <= snap_tol,
                                 _ => false,
                             }).map(|e| e.id.clone());
                             if shift_down {
@@ -3108,7 +3315,7 @@ impl eframe::App for CadApp {
                                         let len = dir.x.hypot(dir.y).max(1e-9);
                                         ((-dir.y / len) * (pt.x - origin.x) + (dir.x / len) * (pt.y - origin.y)).abs() <= snap_tol
                                     }
-                                    EntityKind::Dimension { .. } | EntityKind::Text { .. } => false,
+                                    EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => false,
                                 }).map(|e| e.id.clone());
                                 if let Some(id) = hit {
                                     self.selected_ids = vec![id.clone()];
@@ -3165,13 +3372,61 @@ impl eframe::App for CadApp {
                         }
                         ToolMode::Join => {}
                         ToolMode::Trim => {
+                            // クリックした区間（交点と交点の間）だけを切り取る
                             let hit = self.entities.iter().position(|e| {
-                                !e.locked && !self.layer_locked(&e.layer) && matches!(e.kind, EntityKind::Line { start, end } if dist_to_segment(pt, start, end) <= snap_tol)
+                                !e.locked && !self.layer_locked(&e.layer) && self.layer_visible(&e.layer) && matches!(e.kind, EntityKind::Line { start, end } if dist_to_segment(pt, start, end) <= snap_tol)
                             });
                             if let Some(idx) = hit {
-                                self.push_undo();
-                                self.entities.remove(idx);
-                                self.cmd_log.push("線分をトリムしました。".into());
+                                let target = self.entities[idx].clone();
+                                if let EntityKind::Line { start: a, end: b } = target.kind {
+                                    let dx = b.x - a.x;
+                                    let dy = b.y - a.y;
+                                    let len2 = dx * dx + dy * dy;
+                                    let param = |q: Vec2| ((q.x - a.x) * dx + (q.y - a.y) * dy) / len2.max(1e-12);
+                                    let mut cuts: Vec<f64> = vec![0.0, 1.0];
+                                    for (i, e) in self.entities.iter().enumerate() {
+                                        if i == idx { continue; }
+                                        match &e.kind {
+                                            EntityKind::Line { start, end } => {
+                                                if let Some(p) = segment_intersection(a, b, *start, *end) {
+                                                    cuts.push(param(p));
+                                                }
+                                            }
+                                            EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. } => {
+                                                for p in segment_circle_intersections(a, b, *center, *radius) {
+                                                    cuts.push(param(p));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    cuts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                                    cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
+                                    let click_t = param(pt).clamp(0.0, 1.0);
+                                    let mut interval: Option<(f64, f64)> = None;
+                                    for w in cuts.windows(2) {
+                                        if click_t >= w[0] - 1e-9 && click_t <= w[1] + 1e-9 {
+                                            interval = Some((w[0], w[1]));
+                                            break;
+                                        }
+                                    }
+                                    self.push_undo();
+                                    self.entities.remove(idx);
+                                    if let Some((t0, t1)) = interval {
+                                        let at = |t: f64| Vec2 { x: a.x + dx * t, y: a.y + dy * t };
+                                        let mut kept = 0;
+                                        for (s0, s1) in [(0.0, t0), (t1, 1.0)] {
+                                            if s1 - s0 > 1e-6 {
+                                                kept += 1;
+                                                let mut e = target.clone();
+                                                e.id = self.next_entity_id();
+                                                e.kind = EntityKind::Line { start: at(s0), end: at(s1) };
+                                                self.entities.push(e);
+                                            }
+                                        }
+                                        self.cmd_log.push(format!("トリムしました（残り{}区間）。", kept));
+                                    }
+                                }
                             }
                         }
                         ToolMode::Fillet | ToolMode::Chamfer => {
@@ -3192,6 +3447,28 @@ impl eframe::App for CadApp {
                                 } else {
                                     self.fillet_first = Some(id);
                                 }
+                            }
+                        }
+                        ToolMode::RadiusDim => {
+                            let hit = self.entities.iter().find_map(|e| match &e.kind {
+                                EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. }
+                                    if ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol * 2.0 =>
+                                {
+                                    Some((*center, *radius))
+                                }
+                                _ => None,
+                            });
+                            if let Some((center, radius)) = hit {
+                                let dx = pt.x - center.x;
+                                let dy = pt.y - center.y;
+                                let len = dx.hypot(dy).max(1e-9);
+                                let point = Vec2 { x: center.x + dx / len * radius, y: center.y + dy / len * radius };
+                                self.push_undo();
+                                let id = self.next_entity_id();
+                                self.entities.push(Entity { id, layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::RadiusDim { center, point } });
+                                self.cmd_log.push(format!("半径寸法 R{} を追加しました。", trim_num(radius)));
+                            } else {
+                                self.cmd_log.push("半径寸法: 円の円周をクリックしてください。".into());
                             }
                         }
                         ToolMode::Dimension => {
@@ -3315,6 +3592,20 @@ impl eframe::App for CadApp {
                                 "倍率を入力してEnter。"
                             }.into());
                         }
+                        ToolMode::Paste => {
+                            let dx = pt.x - self.clipboard_anchor.x;
+                            let dy = pt.y - self.clipboard_anchor.y;
+                            let srcs = self.clipboard_entities.clone();
+                            self.push_undo();
+                            let mut new_ids = Vec::new();
+                            for src in &srcs {
+                                let e = self.transformed_copy(src, &|q| Vec2 { x: q.x + dx, y: q.y + dy }, &|a| a, false);
+                                new_ids.push(e.id.clone());
+                                self.entities.push(e);
+                            }
+                            self.selected_ids = new_ids;
+                            self.cmd_log.push(format!("{}件を貼り付けました。", srcs.len()));
+                        }
                         ToolMode::Rect | ToolMode::RectCenter => {
                             if self.pending_point.is_none() {
                                 if let Some((w, h)) = self.rect_preset_size {
@@ -3393,6 +3684,23 @@ impl eframe::App for CadApp {
                             pts.push(self.to_screen(rect, Vec2 { x: center.x + a.cos() * radius, y: center.y + a.sin() * radius }));
                         }
                         draw_pattern_polyline(&painter, &pts, linetype, stroke);
+                    }
+                    EntityKind::RadiusDim { center, point } => {
+                        let a = self.to_screen(rect, *center);
+                        let b = self.to_screen(rect, *point);
+                        painter.line_segment([a, b], stroke);
+                        let dir = (b - a) / (b - a).length().max(1.0);
+                        let perp = egui::vec2(-dir.y, dir.x);
+                        let base = b - dir * 11.0;
+                        painter.add(egui::Shape::convex_polygon(vec![b, base + perp * 3.2, base - perp * 3.2], color, egui::Stroke::NONE));
+                        let r = (point.x - center.x).hypot(point.y - center.y);
+                        painter.text(
+                            egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) - perp * 9.0,
+                            egui::Align2::CENTER_CENTER,
+                            format!("R{r:.1}"),
+                            egui::FontId::proportional(13.0),
+                            color,
+                        );
                     }
                     EntityKind::Text { pos, height, text } => {
                         painter.text(
@@ -3518,7 +3826,7 @@ impl eframe::App for CadApp {
                                         painter.line_segment([a, b], preview);
                                     }
                                 }
-                                EntityKind::Dimension { .. } | EntityKind::Text { .. } => {}
+                                EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => {}
                             }
                         }
                     }
@@ -3589,7 +3897,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.12（Enter繰り返し）",
+        "Manual-CAD v1.13（コピー貼り付け）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

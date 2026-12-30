@@ -202,6 +202,20 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
                 w.f(50, start_angle.to_degrees());
                 w.f(51, end_angle.to_degrees());
             }
+            EntityKind::RadiusDim { center, point } => {
+                line(&mut w, *center, *point);
+                let r = (point.x - center.x).hypot(point.y - center.y);
+                w.pair(0, "TEXT");
+                common(&mut w);
+                let mx = (center.x + point.x) * 0.5;
+                let my = (center.y + point.y) * 0.5;
+                w.f(10, mx); w.f(20, my); w.f(30, 0.0);
+                w.f(40, 3.5);
+                w.pair(1, &format!("R{r:.1}"));
+                w.pair(7, "STANDARD");
+                w.i(72, 1);
+                w.f(11, mx); w.f(21, my); w.f(31, 0.0);
+            }
             EntityKind::Text { pos, height, text } => {
                 w.pair(0, "TEXT");
                 common(&mut w);

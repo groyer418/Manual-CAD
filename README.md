@@ -4,9 +4,17 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v1.12 画面](docs/Manual-CAD-v1.12-ss.png)
+![Manual-CAD v1.13 画面](docs/Manual-CAD-v1.13-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v1.12.exe](releases/Manual-CAD-v1.12.exe)
+ビルド済みEXE: [Manual-CAD-v1.13.exe](releases/Manual-CAD-v1.13.exe)
+
+## v1.13
+
+- コピー・貼り付け（Ctrl+C / Ctrl+V）
+- 寸法自動を区間寸法＋全体寸法へ、中心線は対象外
+- 寸法文字の選択・ドラッグ改善、半径寸法（RDIM）
+- 隠れ線自動を穴由来のみへ修正
+- 吸着に四半円点・交点、トリムは区間切り取り、非表示レイヤーは選択対象外
 
 ## v1.12
 
