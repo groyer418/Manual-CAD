@@ -180,6 +180,7 @@ struct CadApp {
     focus_command: bool,
     drag_select_start: Option<egui::Pos2>,
     dragging_dim_text: Option<String>,
+    dragging_dim_line: Option<String>,
     circle_preset_radius: Option<f64>,
     extend_boundary: Option<String>,
     rect_preset_size: Option<(f64, f64)>,
@@ -520,6 +521,7 @@ impl Default for CadApp {
             focus_command: false,
             drag_select_start: None,
             dragging_dim_text: None,
+            dragging_dim_line: None,
             circle_preset_radius: None,
             extend_boundary: None,
             rect_preset_size: None,
@@ -560,7 +562,7 @@ impl Default for CadApp {
             active_snap: None,
             command_input: String::new(),
             cmd_log: vec![
-                "コマンド: L 線分 / XL 構築線 / C 円 / O 距離 オフセット / TR トリム / F 半径 フィレット / I 部品配置 / DIM 寸法".into(),
+                "コマンド: L 線分 / C 円 / REC 長方形 / O オフセット / TR トリム / DIM 寸法 / G グループ化 / X 分解 / BR 分割 / CENTER 中心表示".into(),
                 "F3 吸着 / F8 直交 / Ctrl+Z 元に戻す / Ctrl+Y やり直し / Ctrl+左ドラッグで図面移動".into(),
             ],
             cmd_history: Vec::new(),
@@ -2845,10 +2847,10 @@ impl eframe::App for CadApp {
                 ui.vertical(|ui| {
                     ui.set_min_height(82.0);
                     ui.horizontal(|ui| {
-                        ui.add_sized([104.0, 26.0], egui::DragValue::new(&mut self.offset_dist).prefix("オフセット: ").speed(0.5));
-                        ui.add_sized([104.0, 26.0], egui::DragValue::new(&mut self.fillet_radius).prefix("フィレットR: ").speed(0.5));
-                        ui.add_sized([92.0, 26.0], egui::DragValue::new(&mut self.chamfer_dist).prefix("面取りC: ").speed(0.5));
-                        if ui.add_sized([76.0, 26.0], egui::Button::new("全体表示 ZE")).clicked() {
+                        ui.add_sized([92.0, 26.0], egui::DragValue::new(&mut self.offset_dist).prefix("オフセット: ").speed(0.5));
+                        ui.add_sized([92.0, 26.0], egui::DragValue::new(&mut self.fillet_radius).prefix("フィレットR: ").speed(0.5));
+                        ui.add_sized([84.0, 26.0], egui::DragValue::new(&mut self.chamfer_dist).prefix("面取りC: ").speed(0.5));
+                        if ui.add_sized([76.0, 26.0], egui::Button::new("全体 ZE")).clicked() {
                             let r = self.canvas_rect;
                             self.zoom_extents(r);
                         }
@@ -2860,8 +2862,8 @@ impl eframe::App for CadApp {
                     ui.horizontal(|ui| {
                         ui.add_sized([76.0, 26.0], egui::DragValue::new(&mut self.array_cols).prefix("列: ").range(1..=50));
                         ui.add_sized([76.0, 26.0], egui::DragValue::new(&mut self.array_rows).prefix("行: ").range(1..=50));
-                        ui.add_sized([118.0, 26.0], egui::DragValue::new(&mut self.array_dx).prefix("横: ").speed(1.0));
-                        ui.add_sized([118.0, 26.0], egui::DragValue::new(&mut self.array_dy).prefix("縦: ").speed(1.0));
+                        ui.add_sized([92.0, 26.0], egui::DragValue::new(&mut self.array_dx).prefix("横: ").speed(1.0));
+                        ui.add_sized([92.0, 26.0], egui::DragValue::new(&mut self.array_dy).prefix("縦: ").speed(1.0));
                         if ui.add_sized([76.0, 26.0], egui::Button::new("矩形配列 AR")).clicked() { self.execute_rect_array(); }
                         ui.add_sized([76.0, 26.0], egui::DragValue::new(&mut self.array_count).prefix("円形個数: ").range(2..=100));
                     });
@@ -3176,7 +3178,34 @@ impl eframe::App for CadApp {
                             }
                         }).map(|e| e.id.clone());
 
-                        if let Some(id) = hit_dim {
+                        // 寸法線そのものを掴んだら、引出線を伸ばしながら寸法位置を動かす
+                        let hit_dim_line = self.entities.iter().find(|e| {
+                            if e.locked || !self.layer_visible(&e.layer) { return false; }
+                            match &e.kind {
+                                EntityKind::Dimension { start, end, offset, .. } => {
+                                    // 描画と同じ画面クランプ後の位置で判定する
+                                    let (da, _db) = dimension_line_points(*start, *end, *offset);
+                                    let sa0 = self.to_screen(rect, *start);
+                                    let sb0 = self.to_screen(rect, *end);
+                                    let a0 = self.to_screen(rect, da);
+                                    let shift = a0 - sa0;
+                                    let shift_len = shift.length().max(1.0);
+                                    let clamped = shift / shift_len * shift_len.clamp(26.0, 110.0);
+                                    let a = sa0 + clamped;
+                                    let b = sb0 + clamped;
+                                    let ab = b - a;
+                                    let t = if ab.length_sq() > 0.0 { ((pos - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                                    (a + ab * t - pos).length() <= 10.0
+                                }
+                                _ => false,
+                            }
+                        }).map(|e| e.id.clone());
+                        if let Some(id) = hit_dim_line {
+                            self.dragging_dim_line = Some(id.clone());
+                            self.dim_text_drag_pushed = false;
+                            self.selected_ids = vec![id];
+                            self.drag_select_start = None;
+                        } else if let Some(id) = hit_dim {
                             self.dragging_dim_text = Some(id.clone());
                             self.dim_text_drag_pushed = false;
                             self.selected_ids = vec![id];
@@ -3209,6 +3238,23 @@ impl eframe::App for CadApp {
                         }
                         self.dragging_endpoint = Some(world);
                     }
+                    if let (Some(id), Some(pos)) = (self.dragging_dim_line.clone(), response.interact_pointer_pos()) {
+                        if !self.dim_text_drag_pushed {
+                            self.push_undo();
+                            self.dim_text_drag_pushed = true;
+                        }
+                        let world_pos = self.to_world(rect, pos);
+                        if let Some(e) = self.entities.iter_mut().find(|e| e.id == id) {
+                            if let EntityKind::Dimension { start, end, offset, .. } = &mut e.kind {
+                                let dx = end.x - start.x;
+                                let dy = end.y - start.y;
+                                let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+                                // dimension_line_pointsの法線方向に合わせた符号付き距離
+                                *offset = (-dy * (world_pos.x - start.x) + dx * (world_pos.y - start.y)) / len;
+                                if offset.abs() < 1.0 { *offset = offset.signum().max(1.0) * 1.0; }
+                            }
+                        }
+                    }
                     if let (Some(id), Some(pos)) = (self.dragging_dim_text.clone(), response.interact_pointer_pos()) {
                         if !self.dim_text_drag_pushed {
                             self.push_undo();
@@ -3233,6 +3279,8 @@ impl eframe::App for CadApp {
                     if self.dragging_endpoint.take().is_some() {
                         self.endpoint_drag_pushed = false;
                         self.cmd_log.push("ストレッチしました。".into());
+                    } else if self.dragging_dim_line.take().is_some() {
+                        self.dim_text_drag_pushed = false;
                     } else if self.dragging_dim_text.take().is_some() {
                         self.dim_text_drag_pushed = false;
                     } else if let (Some(start), Some(end)) = (self.drag_select_start.take(), response.interact_pointer_pos()) {
@@ -3275,7 +3323,7 @@ impl eframe::App for CadApp {
 
             let pointer_pos = ui.input(|i| i.pointer.hover_pos());
             let mut hover_world = pointer_pos.map(|p| self.to_world(rect, p));
-            let snap_tol = (10.0 / self.zoom) as f64;
+            let snap_tol = (8.0 / self.zoom) as f64;
             self.active_snap = hover_world.and_then(|w| self.find_osnap(w, snap_tol));
             if let Some((_, sp)) = self.active_snap {
                 hover_world = Some(sp);
@@ -4130,7 +4178,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.21",
+        "Manual-CAD v1.22",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
