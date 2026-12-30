@@ -130,6 +130,9 @@ enum ToolMode {
     Rotate,
     Scale,
     Rect,
+    Extend,
+    Join,
+    RectCenter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +167,8 @@ struct CadApp {
     drag_select_start: Option<egui::Pos2>,
     dragging_dim_text: Option<String>,
     circle_preset_radius: Option<f64>,
+    extend_boundary: Option<String>,
+    rect_preset_size: Option<(f64, f64)>,
     radius_edit: Option<(String, String)>,
     dim_text_drag_pushed: bool,
     group_choice: [usize; 5],
@@ -181,6 +186,7 @@ struct CadApp {
     ai_model: String,
     ai_base_url: String,
     ai_prompt: String,
+    ime_composing: bool,
     ai_status: String,
     ai_rx: Option<std::sync::mpsc::Receiver<Result<Vec<Entity>, String>>>,
     current_path: Option<std::path::PathBuf>,
@@ -405,6 +411,8 @@ impl Default for CadApp {
             drag_select_start: None,
             dragging_dim_text: None,
             circle_preset_radius: None,
+            extend_boundary: None,
+            rect_preset_size: None,
             radius_edit: None,
             dim_text_drag_pushed: false,
             group_choice: [0, 0, 0, 0, 0],
@@ -422,6 +430,7 @@ impl Default for CadApp {
             ai_model: load_ai_settings().2,
             ai_base_url: load_ai_settings().3,
             ai_prompt: String::new(),
+            ime_composing: false,
             ai_status: String::new(),
             ai_rx: None,
             current_path: None,
@@ -987,7 +996,16 @@ impl CadApp {
             }
             ToolMode::Rotate => self.cmd_log.push("回転: 要素を選択し、基点をクリックして角度を入力してください。".into()),
             ToolMode::Scale => self.cmd_log.push("尺度変更: 要素を選択し、基点をクリックして倍率を入力してください。".into()),
-            ToolMode::Rect => self.cmd_log.push("長方形: 1つ目の角をクリックしてください。".into()),
+            ToolMode::Rect => self.cmd_log.push("長方形: 1つ目の角をクリック（サイズは REC 100x60 や角クリック後に 100x60 入力でも可）。".into()),
+            ToolMode::RectCenter => self.cmd_log.push("中心長方形: 中心をクリック（サイズは CREC 100x60 や中心クリック後に 100x60 入力でも可）。".into()),
+            ToolMode::Extend => {
+                self.extend_boundary = None;
+                self.cmd_log.push("延長: 境界になる線分・円をクリックしてください。".into());
+            }
+            ToolMode::Join => {
+                self.join_selected_lines();
+                self.tool = ToolMode::Select;
+            }
             ToolMode::CircularArray => {
                 if self.selected_ids.is_empty() {
                     self.cmd_log.push("円形配列: 先に複写する要素を選択してください。".into());
@@ -1399,6 +1417,166 @@ impl CadApp {
         self.cmd_log.push(format!("隠れ線自動: 漏れていた隠れ線{}件を破線で補完しました（画層「隠れ線」）。", n));
     }
 
+
+    fn join_selected_lines(&mut self) {
+        let selected: Vec<Entity> = self.entities.iter()
+            .filter(|e| self.selected_ids.contains(&e.id) && !e.locked && matches!(e.kind, EntityKind::Line { .. }))
+            .cloned().collect();
+        if selected.len() < 2 {
+            self.cmd_log.push("線統合: 同一直線上の線分を2本以上選択してください。".into());
+            return;
+        }
+        // 方向と直線の位置でグループ化し、端から端まで1本にする
+        let mut groups: Vec<(f64, f64, f64, Vec<Entity>)> = Vec::new(); // (角度, 垂直距離, 基準点射影, 要素)
+        for e in &selected {
+            if let EntityKind::Line { start, end } = e.kind {
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let len = dx.hypot(dy).max(1e-9);
+                let mut ang = dy.atan2(dx);
+                if ang < 0.0 { ang += std::f64::consts::PI; }
+                if ang >= std::f64::consts::PI { ang -= std::f64::consts::PI; }
+                let (ux, uy) = (ang.cos(), ang.sin());
+                let perp = -uy * start.x + ux * start.y;
+                let _ = len;
+                if let Some(g) = groups.iter_mut().find(|g| (g.0 - ang).abs() < 1e-6 && (g.1 - perp).abs() < 1e-6 && g.3[0].layer == e.layer) {
+                    g.3.push(e.clone());
+                } else {
+                    groups.push((ang, perp, 0.0, vec![e.clone()]));
+                }
+            }
+        }
+        let mut merged = 0usize;
+        let mut new_entities: Vec<Entity> = Vec::new();
+        let mut remove_ids: Vec<String> = Vec::new();
+        for (ang, perp, _, ents) in &groups {
+            if ents.len() < 2 { continue; }
+            let (ux, uy) = (ang.cos(), ang.sin());
+            let (nx, ny) = (-uy, ux);
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for e in ents {
+                if let EntityKind::Line { start, end } = e.kind {
+                    for q in [start, end] {
+                        let t = ux * q.x + uy * q.y;
+                        lo = lo.min(t);
+                        hi = hi.max(t);
+                    }
+                }
+                remove_ids.push(e.id.clone());
+            }
+            let mut base = ents[0].clone();
+            base.kind = EntityKind::Line {
+                start: Vec2 { x: ux * lo + nx * perp, y: uy * lo + ny * perp },
+                end: Vec2 { x: ux * hi + nx * perp, y: uy * hi + ny * perp },
+            };
+            new_entities.push(base);
+            merged += ents.len();
+        }
+        if new_entities.is_empty() {
+            self.cmd_log.push("線統合: 同一直線上の線分がありませんでした。".into());
+            return;
+        }
+        self.push_undo();
+        self.entities.retain(|e| !remove_ids.contains(&e.id));
+        self.selected_ids = new_entities.iter().map(|e| e.id.clone()).collect();
+        let n = new_entities.len();
+        self.entities.extend(new_entities);
+        self.cmd_log.push(format!("線統合: {}本を{}本に統合しました。", merged, n));
+    }
+
+    fn extend_line_to_boundary(&mut self, boundary_id: &str, pt: Vec2, snap_tol: f64) {
+        let Some(boundary) = self.entities.iter().find(|e| e.id == boundary_id).cloned() else { return; };
+        let hit = self.entities.iter().position(|e| {
+            e.id != boundary_id && !e.locked && matches!(e.kind, EntityKind::Line { start, end } if dist_to_segment(pt, start, end) <= snap_tol)
+        });
+        let Some(idx) = hit else { return; };
+        let (start, end) = match self.entities[idx].kind {
+            EntityKind::Line { start, end } => (start, end),
+            _ => return,
+        };
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let len = dx.hypot(dy).max(1e-9);
+        let (ux, uy) = (dx / len, dy / len);
+        // クリックに近い端を伸ばす
+        let extend_start = (pt.x - start.x).hypot(pt.y - start.y) < (pt.x - end.x).hypot(pt.y - end.y);
+        let mut candidates: Vec<Vec2> = Vec::new();
+        match boundary.kind {
+            EntityKind::Line { start: bs, end: be } => {
+                let bdx = be.x - bs.x;
+                let bdy = be.y - bs.y;
+                let denom = ux * bdy - uy * bdx;
+                if denom.abs() > 1e-9 {
+                    let t = ((bs.x - start.x) * bdy - (bs.y - start.y) * bdx) / denom;
+                    let q = Vec2 { x: start.x + ux * t, y: start.y + uy * t };
+                    // 交点が境界線分の範囲内か
+                    let bl = bdx.hypot(bdy).max(1e-9);
+                    let bt = ((q.x - bs.x) * bdx + (q.y - bs.y) * bdy) / (bl * bl);
+                    if (-0.001..=1.001).contains(&bt) {
+                        candidates.push(q);
+                    }
+                }
+            }
+            EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. } => {
+                let fx = start.x - center.x;
+                let fy = start.y - center.y;
+                let b = fx * ux + fy * uy;
+                let c = fx * fx + fy * fy - radius * radius;
+                let disc = b * b - c;
+                if disc >= 0.0 {
+                    for t in [-b - disc.sqrt(), -b + disc.sqrt()] {
+                        candidates.push(Vec2 { x: start.x + ux * t, y: start.y + uy * t });
+                    }
+                }
+            }
+            _ => {}
+        }
+        // 伸ばす方向にある交点のうち一番近いもの
+        let chosen = candidates.into_iter().filter(|q| {
+            if extend_start {
+                (q.x - start.x) * ux + (q.y - start.y) * uy < -1e-6
+            } else {
+                (q.x - end.x) * ux + (q.y - end.y) * uy > 1e-6
+            }
+        }).min_by(|a, b| {
+            let da = if extend_start { (a.x - start.x).hypot(a.y - start.y) } else { (a.x - end.x).hypot(a.y - end.y) };
+            let db = if extend_start { (b.x - start.x).hypot(b.y - start.y) } else { (b.x - end.x).hypot(b.y - end.y) };
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        match chosen {
+            Some(q) => {
+                self.push_undo();
+                if let EntityKind::Line { start: s2, end: e2 } = &mut self.entities[idx].kind {
+                    if extend_start { *s2 = q; } else { *e2 = q; }
+                }
+                self.cmd_log.push("線分を境界まで延長しました。".into());
+            }
+            None => self.cmd_log.push("延長できませんでした（境界と交わりません）。".into()),
+        }
+    }
+
+    fn draw_rect(&mut self, a: Vec2, b: Vec2) {
+        self.push_undo();
+        let corners = [
+            Vec2 { x: a.x, y: a.y },
+            Vec2 { x: b.x, y: a.y },
+            Vec2 { x: b.x, y: b.y },
+            Vec2 { x: a.x, y: b.y },
+        ];
+        for i in 0..4 {
+            let id = self.next_entity_id();
+            self.entities.push(Entity {
+                id,
+                layer: self.active_layer.clone(),
+                color_override: None,
+                linetype_override: None,
+                locked: false,
+                kind: EntityKind::Line { start: corners[i], end: corners[(i + 1) % 4] },
+            });
+        }
+    }
+
     fn execute_command(&mut self) {
         let raw = self.command_input.trim().to_string();
         if raw.is_empty() {
@@ -1437,6 +1615,27 @@ impl CadApp {
                     );
                 }
                 self.pending_point = None;
+                self.command_input.clear();
+                return;
+            }
+        }
+        if matches!(self.tool, ToolMode::Rect | ToolMode::RectCenter) {
+            let cleaned = raw.replace(['x', 'X', ',', '×'], " ");
+            let nums: Vec<f64> = cleaned.split_whitespace().filter_map(|t| t.parse::<f64>().ok()).collect();
+            if nums.len() == 2 && nums[0] > 0.0 && nums[1] > 0.0 {
+                let (w, h) = (nums[0], nums[1]);
+                if let Some(a) = self.pending_point.take() {
+                    if self.tool == ToolMode::RectCenter {
+                        self.draw_rect(Vec2 { x: a.x - w / 2.0, y: a.y - h / 2.0 }, Vec2 { x: a.x + w / 2.0, y: a.y + h / 2.0 });
+                    } else {
+                        self.draw_rect(a, Vec2 { x: a.x + w, y: a.y + h });
+                    }
+                    self.cmd_log.push(format!("長方形 {}×{} を作図しました。", trim_num(w), trim_num(h)));
+                } else {
+                    self.rect_preset_size = Some((w, h));
+                    self.cmd_log.push(format!("長方形 {}×{}。{}をクリックしてください。", trim_num(w), trim_num(h),
+                        if self.tool == ToolMode::RectCenter { "中心" } else { "1つ目の角" }));
+                }
                 self.command_input.clear();
                 return;
             }
@@ -1502,13 +1701,32 @@ impl CadApp {
                 }
             }
             "TR" => { self.tool = ToolMode::Trim; self.pending_point = None; }
+            "EX" | "EXTEND" => self.activate_tool(ToolMode::Extend),
+            "J" | "JOIN" => self.join_selected_lines(),
             "I" => { self.tool = ToolMode::InsertPart; self.pending_point = None; }
             "M" | "MOVE" => self.activate_tool(ToolMode::Move),
             "CO" | "CP" | "COPY" => self.activate_tool(ToolMode::Copy),
             "RO" | "ROTATE" => self.activate_tool(ToolMode::Rotate),
             "SC" | "SCALE" => self.activate_tool(ToolMode::Scale),
             "E" | "ERASE" => self.delete_selected(),
-            "REC" | "RECTANG" => self.activate_tool(ToolMode::Rect),
+            "REC" | "RECTANG" => {
+                self.activate_tool(ToolMode::Rect);
+                let cleaned = raw.replace(['x', 'X', ',', '×'], " ");
+                let nums: Vec<f64> = cleaned.split_whitespace().skip(1).filter_map(|t| t.parse::<f64>().ok()).collect();
+                if nums.len() == 2 && nums[0] > 0.0 && nums[1] > 0.0 {
+                    self.rect_preset_size = Some((nums[0], nums[1]));
+                    self.cmd_log.push(format!("長方形 {}×{}。1つ目の角をクリックしてください。", trim_num(nums[0]), trim_num(nums[1])));
+                }
+            }
+            "CREC" => {
+                self.activate_tool(ToolMode::RectCenter);
+                let cleaned = raw.replace(['x', 'X', ',', '×'], " ");
+                let nums: Vec<f64> = cleaned.split_whitespace().skip(1).filter_map(|t| t.parse::<f64>().ok()).collect();
+                if nums.len() == 2 && nums[0] > 0.0 && nums[1] > 0.0 {
+                    self.rect_preset_size = Some((nums[0], nums[1]));
+                    self.cmd_log.push(format!("中心長方形 {}×{}。中心をクリックしてください。", trim_num(nums[0]), trim_num(nums[1])));
+                }
+            }
             "ZE" | "ZOOM" => self.cmd_log.push("全体表示は右パネルの「全体表示」ボタンで実行してください。".into()),
             "U" | "UNDO" => self.undo(),
             "MI" | "MIRROR" => self.activate_tool(ToolMode::Mirror),
@@ -1761,6 +1979,8 @@ enum IconKind {
     HiddenAuto,
     DimAuto,
     Ai,
+    Extend,
+    Join,
 }
 
 /// グループボタン: 本体クリックで現在の工具、右の三角クリックで切り替えメニュー。
@@ -1970,6 +2190,21 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: e
             painter.line_segment([p(-3.5, -5.5), p(3.5, 1.5)], star);
             painter.line_segment([p(3.5, -5.5), p(-3.5, 1.5)], star);
         }
+        IconKind::Extend => {
+            painter.line_segment([p(8.0, -11.0), p(8.0, 11.0)], s);
+            painter.line_segment([p(-12.0, 0.0), p(-2.0, 0.0)], s);
+            for x in [1.0, 4.0] { painter.line_segment([p(x, 0.0), p(x + 2.0, 0.0)], thin); }
+            painter.line_segment([p(8.0, 0.0), p(3.0, -4.0)], thin);
+            painter.line_segment([p(8.0, 0.0), p(3.0, 4.0)], thin);
+        }
+        IconKind::Join => {
+            painter.line_segment([p(-12.0, 0.0), p(-3.0, 0.0)], s);
+            painter.line_segment([p(3.0, 0.0), p(12.0, 0.0)], s);
+            painter.line_segment([p(-3.0, -4.0), p(0.0, 0.0)], thin);
+            painter.line_segment([p(-3.0, 4.0), p(0.0, 0.0)], thin);
+            painter.line_segment([p(3.0, -4.0), p(0.0, 0.0)], thin);
+            painter.line_segment([p(3.0, 4.0), p(0.0, 0.0)], thin);
+        }
         IconKind::Open => {
             // フォルダ
             painter.line_segment([p(-12.0, 8.0), p(-12.0, -6.0)], s);
@@ -2081,6 +2316,29 @@ impl eframe::App for CadApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.ai_rx = None; }
             }
         }
+        // 日本語変換の確定Enterで改行・実行しないよう、変換中はEnterを捨てる
+        {
+            let mut composing = self.ime_composing;
+            let mut ime_event = false;
+            ctx.input(|i| {
+                for e in &i.events {
+                    if let egui::Event::Ime(ime) = e {
+                        ime_event = true;
+                        match ime {
+                            egui::ImeEvent::Preedit(t) => composing = !t.is_empty(),
+                            egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => composing = false,
+                            egui::ImeEvent::Enabled => {}
+                        }
+                    }
+                }
+            });
+            if self.ime_composing || ime_event {
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+                });
+            }
+            self.ime_composing = composing;
+        }
         // 文字ずれ対策: フォント実測に依存しない固定寸法を全体へ適用する
         ctx.style_mut(|style| {
             style.spacing.interact_size.y = 26.0;
@@ -2127,10 +2385,12 @@ impl eframe::App for CadApp {
                     self.open_group = None;
                 }
                 let groups: [(&str, &[(&str, &str, ToolMode, IconKind)]); 5] = [
-                    ("直線系", &[("線分", "L", ToolMode::Line, IconKind::Line), ("構築線", "XL", ToolMode::XLine, IconKind::XLine), ("長方形", "REC", ToolMode::Rect, IconKind::Rect)]),
+                    ("直線系", &[("線分", "L", ToolMode::Line, IconKind::Line), ("構築線", "XL", ToolMode::XLine, IconKind::XLine), ("長方形", "REC", ToolMode::Rect, IconKind::Rect), ("中心長方形", "CREC", ToolMode::RectCenter, IconKind::Rect)]),
                     ("円系", &[("円", "C", ToolMode::Circle, IconKind::Circle)]),
                     ("編集系", &[
                         ("トリム", "TR", ToolMode::Trim, IconKind::Trim),
+                        ("延長", "EX", ToolMode::Extend, IconKind::Extend),
+                        ("線統合", "J", ToolMode::Join, IconKind::Join),
                         ("線対称", "MI", ToolMode::Mirror, IconKind::Mirror),
                         ("点対称", "PS", ToolMode::PointSym, IconKind::PointSym),
                         ("円形配列", "CA", ToolMode::CircularArray, IconKind::Array),
@@ -2380,9 +2640,9 @@ impl eframe::App for CadApp {
                 .open(&mut open)
                 .default_size([460.0, 340.0])
                 .show(ctx, |ui| {
-                    ui.label("指示文をAI APIへ送り、返ってきた図面JSONを作図します。現在の図面も一緒に送るので修正指示もできます。プロバイダごとにキーとモデルを保存します。");
+                    ui.add_sized([432.0, 42.0], egui::Label::new("指示文をAI APIへ送り、返ってきた図面JSONを作図します。現在の図面も一緒に送るので修正指示もできます。プロバイダごとにキーとモデルを保存します。").wrap());
                     ui.horizontal(|ui| {
-                        ui.label("プロバイダ:");
+                        ui.add_sized([96.0, 26.0], egui::Label::new("プロバイダ:"));
                         let before = self.ai_provider.clone();
                         egui::ComboBox::from_id_salt("ai_provider")
                             .selected_text(self.ai_provider.clone())
@@ -2398,27 +2658,27 @@ impl eframe::App for CadApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("APIキー:");
-                        ui.add(egui::TextEdit::singleline(&mut self.ai_api_key).password(true).desired_width(300.0));
+                        ui.add_sized([96.0, 26.0], egui::Label::new("APIキー:"));
+                        ui.add_sized([320.0, 26.0], egui::TextEdit::singleline(&mut self.ai_api_key).password(true));
                     });
                     ui.horizontal(|ui| {
-                        ui.label("モデル:");
-                        ui.add(egui::TextEdit::singleline(&mut self.ai_model).desired_width(200.0));
+                        ui.add_sized([96.0, 26.0], egui::Label::new("モデル:"));
+                        ui.add_sized([320.0, 26.0], egui::TextEdit::singleline(&mut self.ai_model));
                     });
                     if self.ai_provider != "Gemini" {
                         ui.horizontal(|ui| {
-                            ui.label("ベースURL:");
-                            ui.add(egui::TextEdit::singleline(&mut self.ai_base_url).desired_width(300.0));
+                            ui.add_sized([96.0, 26.0], egui::Label::new("ベースURL:"));
+                            ui.add_sized([320.0, 26.0], egui::TextEdit::singleline(&mut self.ai_base_url));
                         });
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("キーとモデルを保存").clicked() {
+                        if ui.add_sized([160.0, 26.0], egui::Button::new("キーとモデルを保存")).clicked() {
                             save_ai_settings(&self.ai_provider, &self.ai_api_key, &self.ai_model, &self.ai_base_url);
                             self.ai_status = "保存しました（%APPDATA%\\Manual-CAD\\ai_settings.json）。".into();
                         }
                     });
-                    ui.label("指示:");
-                    ui.add(egui::TextEdit::multiline(&mut self.ai_prompt).desired_width(430.0).desired_rows(4)
+                    ui.add_sized([96.0, 20.0], egui::Label::new("指示:"));
+                    ui.add_sized([432.0, 88.0], egui::TextEdit::multiline(&mut self.ai_prompt).desired_rows(4)
                         .hint_text("例: 100x60の板を描き、四隅から10mm内側に直径6の穴をあけて"));
                     let busy = self.ai_rx.is_some();
                     if ui.add_enabled(!busy, egui::Button::new(if busy { "送信中…" } else { "送信して作図" })).clicked() {
@@ -2868,6 +3128,23 @@ impl eframe::App for CadApp {
                                 self.offset_stage = OffsetStage::Object;
                             }
                         },
+                        ToolMode::Extend => {
+                            if let Some(bid) = self.extend_boundary.clone() {
+                                self.extend_line_to_boundary(&bid, pt, snap_tol);
+                            } else {
+                                let hit = self.entities.iter().find(|e| match &e.kind {
+                                    EntityKind::Line { start, end } => dist_to_segment(pt, *start, *end) <= snap_tol,
+                                    EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. } =>
+                                        ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol,
+                                    _ => false,
+                                }).map(|e| e.id.clone());
+                                if let Some(id) = hit {
+                                    self.extend_boundary = Some(id);
+                                    self.cmd_log.push("延長: 伸ばしたい線分の、伸ばす側の端近くをクリックしてください。".into());
+                                }
+                            }
+                        }
+                        ToolMode::Join => {}
                         ToolMode::Trim => {
                             let hit = self.entities.iter().position(|e| {
                                 !e.locked && !self.layer_locked(&e.layer) && matches!(e.kind, EntityKind::Line { start, end } if dist_to_segment(pt, start, end) <= snap_tol)
@@ -3019,30 +3296,31 @@ impl eframe::App for CadApp {
                                 "倍率を入力してEnter。"
                             }.into());
                         }
-                        ToolMode::Rect => {
-                            if let Some(a) = self.pending_point.take() {
-                                self.push_undo();
-                                let corners = [
-                                    Vec2 { x: a.x, y: a.y },
-                                    Vec2 { x: pt.x, y: a.y },
-                                    Vec2 { x: pt.x, y: pt.y },
-                                    Vec2 { x: a.x, y: pt.y },
-                                ];
-                                for i in 0..4 {
-                                    let id = self.next_entity_id();
-                                    self.entities.push(Entity {
-                                        id,
-                                        layer: self.active_layer.clone(),
-                                        color_override: None,
-                                        linetype_override: None,
-                                        locked: false,
-                                        kind: EntityKind::Line { start: corners[i], end: corners[(i + 1) % 4] },
+                        ToolMode::Rect | ToolMode::RectCenter => {
+                            if self.pending_point.is_none() {
+                                if let Some((w, h)) = self.rect_preset_size {
+                                    if self.tool == ToolMode::RectCenter {
+                                        self.draw_rect(Vec2 { x: pt.x - w / 2.0, y: pt.y - h / 2.0 }, Vec2 { x: pt.x + w / 2.0, y: pt.y + h / 2.0 });
+                                    } else {
+                                        self.draw_rect(pt, Vec2 { x: pt.x + w, y: pt.y + h });
+                                    }
+                                    self.cmd_log.push(format!("長方形 {}×{} を作図しました。続けてクリックで同じサイズ、Escで終了。", trim_num(w), trim_num(h)));
+                                } else {
+                                    self.pending_point = Some(pt);
+                                    self.cmd_log.push(if self.tool == ToolMode::RectCenter {
+                                        "反対側の角をクリックするか、100x60 のようにサイズ入力してください。".into()
+                                    } else {
+                                        "反対側の角をクリックするか、100x60 のようにサイズ入力してください。".into()
                                     });
+                                    self.focus_command = true;
+                                }
+                            } else if let Some(a) = self.pending_point.take() {
+                                if self.tool == ToolMode::RectCenter {
+                                    self.draw_rect(Vec2 { x: 2.0 * a.x - pt.x, y: 2.0 * a.y - pt.y }, pt);
+                                } else {
+                                    self.draw_rect(a, pt);
                                 }
                                 self.cmd_log.push("長方形を作図しました。".into());
-                            } else {
-                                self.pending_point = Some(pt);
-                                self.cmd_log.push("反対側の角をクリックしてください。".into());
                             }
                         }
                     }
@@ -3238,6 +3516,16 @@ impl eframe::App for CadApp {
                         painter.line_segment([sa, sb], preview);
                         painter.circle_filled(sa, 3.0, egui::Color32::LIGHT_BLUE);
                     }
+                    ToolMode::RectCenter => {
+                        let other = egui::pos2(2.0 * sa.x - sb.x, 2.0 * sa.y - sb.y);
+                        let r = egui::Rect::from_two_pos(other, sb);
+                        painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(120, 200, 255, 35));
+                        painter.rect_stroke(r, 0.0, preview);
+                        painter.circle_filled(sa, 3.0, egui::Color32::LIGHT_BLUE);
+                        let w = (hw.x - a.x).abs() * 2.0;
+                        let h = (hw.y - a.y).abs() * 2.0;
+                        painter.text(sb + egui::vec2(10.0, -10.0), egui::Align2::LEFT_BOTTOM, format!("{w:.1} × {h:.1}"), egui::FontId::proportional(13.0), egui::Color32::LIGHT_BLUE);
+                    }
                     ToolMode::Rect => {
                         let r = egui::Rect::from_two_pos(sa, sb);
                         painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(120, 200, 255, 35));
@@ -3282,7 +3570,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.10（DXF色保持）",
+        "Manual-CAD v1.11（延長・線統合）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
