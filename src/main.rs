@@ -83,6 +83,8 @@ pub enum EntityKind {
     },
     Text { pos: Vec2, height: f64, text: String },
     RadiusDim { center: Vec2, point: Vec2 },
+    DiameterDim { center: Vec2, point: Vec2 },
+    AngleDim { vertex: Vec2, p1: Vec2, p2: Vec2 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +138,9 @@ enum ToolMode {
     RectCenter,
     Paste,
     RadiusDim,
+    CopyBase,
+    DiameterDim,
+    AngleDim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +198,11 @@ struct CadApp {
     last_command: Option<String>,
     clipboard_entities: Vec<Entity>,
     clipboard_anchor: Vec2,
+    grid_step: Option<f64>,
+    queued_click: Option<Vec2>,
+    dragging_endpoint: Option<Vec2>,
+    endpoint_drag_pushed: bool,
+    angle_points: Vec<Vec2>,
     ai_status: String,
     ai_rx: Option<std::sync::mpsc::Receiver<Result<Vec<Entity>, String>>>,
     current_path: Option<std::path::PathBuf>,
@@ -440,6 +450,11 @@ impl Default for CadApp {
             last_command: None,
             clipboard_entities: Vec::new(),
             clipboard_anchor: Vec2 { x: 0.0, y: 0.0 },
+            grid_step: None,
+            queued_click: None,
+            dragging_endpoint: None,
+            endpoint_drag_pushed: false,
+            angle_points: Vec::new(),
             ai_status: String::new(),
             ai_rx: None,
             current_path: None,
@@ -580,7 +595,7 @@ impl CadApp {
                     check("端点", *start);
                     check("端点", *end);
                 }
-                EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => {}
+                EntityKind::Text { .. } | EntityKind::RadiusDim { .. } | EntityKind::DiameterDim { .. } | EntityKind::AngleDim { .. } => {}
             }
         }
         // 交点（線分同士・線分と円・円同士）
@@ -699,7 +714,7 @@ impl CadApp {
                 }
                 Some(EntityKind::Arc { center: *center, radius: r, start_angle: *start_angle, end_angle: *end_angle })
             }
-            EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => None,
+            EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } | EntityKind::DiameterDim { .. } | EntityKind::AngleDim { .. } => None,
         }
     }
 
@@ -1127,6 +1142,8 @@ impl CadApp {
             },
             EntityKind::Text { pos, height, text } => EntityKind::Text { pos: map(*pos), height: *height, text: text.clone() },
             EntityKind::RadiusDim { center, point } => EntityKind::RadiusDim { center: map(*center), point: map(*point) },
+            EntityKind::DiameterDim { center, point } => EntityKind::DiameterDim { center: map(*center), point: map(*point) },
+            EntityKind::AngleDim { vertex, p1, p2 } => EntityKind::AngleDim { vertex: map(*vertex), p1: map(*p1), p2: map(*p2) },
         };
         Entity {
             id: self.next_entity_id(),
@@ -1737,6 +1754,15 @@ impl CadApp {
         self.cmd_history.push(raw.clone());
         self.history_idx = None;
         self.cmd_log.push(format!("> {raw}"));
+        // 座標入力 x,y（作図中のクリック代わり）
+        if self.tool != ToolMode::Select && raw.contains(',') {
+            let nums: Vec<f64> = raw.split(',').filter_map(|t| t.trim().parse::<f64>().ok()).collect();
+            if nums.len() == 2 {
+                self.queued_click = Some(Vec2 { x: nums[0], y: nums[1] });
+                self.command_input.clear();
+                return;
+            }
+        }
         if matches!(self.tool, ToolMode::Rotate | ToolMode::Scale) {
             if let (Some(base), Ok(v)) = (self.pending_point, raw.parse::<f64>()) {
                 if self.tool == ToolMode::Rotate {
@@ -1880,6 +1906,27 @@ impl CadApp {
                 self.cmd_log.push("矩形配列: 要素を選択し、右パネルの列数・行数・間隔を設定して「矩形配列を実行」を押してください。".into());
             }
             "CA" => self.activate_tool(ToolMode::CircularArray),
+            "DDIM" => {
+                self.tool = ToolMode::DiameterDim;
+                self.cmd_log.push("直径寸法: 円をクリックしてください。".into());
+            }
+            "ADIM" => {
+                self.tool = ToolMode::AngleDim;
+                self.angle_points.clear();
+                self.cmd_log.push("角度寸法: 頂点→1点目→2点目の順にクリックしてください。".into());
+            }
+            "GRID" => {
+                match parts.get(1).and_then(|x| x.parse::<f64>().ok()) {
+                    Some(v) if v > 0.0 => {
+                        self.grid_step = Some(v);
+                        self.cmd_log.push(format!("グリッド吸着 {}mm を有効にしました（GRID 0で解除）。", trim_num(v)));
+                    }
+                    _ => {
+                        self.grid_step = None;
+                        self.cmd_log.push("グリッド吸着を解除しました。".into());
+                    }
+                }
+            }
             "RDIM" => {
                 self.tool = ToolMode::RadiusDim;
                 self.pending_point = None;
@@ -1975,6 +2022,14 @@ fn entity_bbox(e: &Entity) -> Option<(Vec2, Vec2)> {
         EntityKind::Dimension { start, end, .. } => Some((
             Vec2 { x: start.x.min(end.x), y: start.y.min(end.y) },
             Vec2 { x: start.x.max(end.x), y: start.y.max(end.y) },
+        )),
+        EntityKind::DiameterDim { center, point } => Some((
+            Vec2 { x: center.x.min(point.x) - (point.x - center.x).abs(), y: center.y.min(point.y) - (point.y - center.y).abs() },
+            Vec2 { x: center.x.max(point.x) + (point.x - center.x).abs(), y: center.y.max(point.y) + (point.y - center.y).abs() },
+        )),
+        EntityKind::AngleDim { vertex, p1, p2 } => Some((
+            Vec2 { x: vertex.x.min(p1.x).min(p2.x), y: vertex.y.min(p1.y).min(p2.y) },
+            Vec2 { x: vertex.x.max(p1.x).max(p2.x), y: vertex.y.max(p1.y).max(p2.y) },
         )),
         EntityKind::RadiusDim { center, point } => Some((
             Vec2 { x: center.x.min(point.x), y: center.y.min(point.y) },
@@ -2559,7 +2614,16 @@ impl eframe::App for CadApp {
                 self.selected_ids.retain(|id| ents.iter().find(|e| &e.id == id).map_or(false, |e| !hidden.contains(&e.layer)));
             }
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) && !self.selected_ids.is_empty()
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C))
+            && !self.show_ai_window && !self.show_parts_window && self.radius_edit.is_none() {
+            if self.selected_ids.is_empty() {
+                self.cmd_log.push("起点コピー: 先に要素を選択してください。".into());
+            } else {
+                self.tool = ToolMode::CopyBase;
+                self.cmd_log.push("起点コピー: 起点をクリックしてください。".into());
+            }
+        }
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::C)) && !self.selected_ids.is_empty()
             && !self.show_ai_window && !self.show_parts_window && self.radius_edit.is_none() {
             self.copy_selected_to_clipboard(ctx);
         }
@@ -2625,7 +2689,7 @@ impl eframe::App for CadApp {
                         ("回転", "RO", ToolMode::Rotate, IconKind::Rotate),
                         ("尺度", "SC", ToolMode::Scale, IconKind::Scale),
                     ]),
-                    ("配置系", &[("部品配置", "I", ToolMode::InsertPart, IconKind::Insert), ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension), ("半径寸法", "RDIM", ToolMode::RadiusDim, IconKind::Dimension)]),
+                    ("配置系", &[("部品配置", "I", ToolMode::InsertPart, IconKind::Insert), ("寸法", "DIM", ToolMode::Dimension, IconKind::Dimension), ("半径寸法", "RDIM", ToolMode::RadiusDim, IconKind::Dimension), ("直径寸法", "DDIM", ToolMode::DiameterDim, IconKind::Dimension), ("角度寸法", "ADIM", ToolMode::AngleDim, IconKind::Dimension)]),
                     ("角部系", &[("フィレット", "F", ToolMode::Fillet, IconKind::Fillet), ("面取り", "CHA", ToolMode::Chamfer, IconKind::Chamfer)]),
                 ];
                 let mut menu_anchor: Option<(usize, egui::Rect)> = None;
@@ -3000,6 +3064,8 @@ impl eframe::App for CadApp {
                         EntityKind::Dimension { start, .. } => start,
                         EntityKind::Text { pos, .. } => pos,
                         EntityKind::RadiusDim { center, .. } => center,
+                        EntityKind::DiameterDim { center, .. } => center,
+                        EntityKind::AngleDim { vertex, .. } => vertex,
                     }).unwrap_or(Vec2 { x: 0.0, y: 0.0 });
                     let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
                     self.push_undo();
@@ -3125,6 +3191,25 @@ impl eframe::App for CadApp {
             if self.tool == ToolMode::Select && !ctrl_down {
                 if response.drag_started_by(egui::PointerButton::Primary) {
                     let press_pos = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+                    // ストレッチ: 線分の端点を掴んでドラッグ（同じ点の端点は一緒に動く）
+                    if let Some(pos) = press_pos {
+                        let world = self.to_world(rect, pos);
+                        let tol = (10.0 / self.zoom) as f64;
+                        let grip = self.entities.iter().filter(|e| !e.locked && self.layer_visible(&e.layer)).find_map(|e| match &e.kind {
+                            EntityKind::Line { start, end } => {
+                                if (start.x - world.x).hypot(start.y - world.y) <= tol { Some(*start) }
+                                else if (end.x - world.x).hypot(end.y - world.y) <= tol { Some(*end) }
+                                else { None }
+                            }
+                            _ => None,
+                        });
+                        if let Some(g) = grip {
+                            self.dragging_endpoint = Some(g);
+                            self.endpoint_drag_pushed = false;
+                            self.drag_select_start = None;
+                        }
+                    }
+                    if self.dragging_endpoint.is_none() {
                     if let Some(pos) = press_pos {
                         let hit_dim = self.entities.iter().find(|e| {
                             if e.locked || !self.layer_visible(&e.layer) {
@@ -3151,8 +3236,27 @@ impl eframe::App for CadApp {
                             self.drag_select_start = Some(pos);
                         }
                     }
+                    }
                 }
                 if response.dragged_by(egui::PointerButton::Primary) {
+                    if let (Some(old), Some(pos)) = (self.dragging_endpoint, response.interact_pointer_pos()) {
+                        if !self.endpoint_drag_pushed {
+                            self.push_undo();
+                            self.endpoint_drag_pushed = true;
+                        }
+                        let mut world = self.to_world(rect, pos);
+                        if let Some(step) = self.grid_step {
+                            world = Vec2 { x: (world.x / step).round() * step, y: (world.y / step).round() * step };
+                        }
+                        for e in self.entities.iter_mut() {
+                            if e.locked { continue; }
+                            if let EntityKind::Line { start, end } = &mut e.kind {
+                                if (start.x - old.x).abs() < 1e-6 && (start.y - old.y).abs() < 1e-6 { *start = world; }
+                                if (end.x - old.x).abs() < 1e-6 && (end.y - old.y).abs() < 1e-6 { *end = world; }
+                            }
+                        }
+                        self.dragging_endpoint = Some(world);
+                    }
                     if let (Some(id), Some(pos)) = (self.dragging_dim_text.clone(), response.interact_pointer_pos()) {
                         if !self.dim_text_drag_pushed {
                             self.push_undo();
@@ -3171,7 +3275,10 @@ impl eframe::App for CadApp {
                     }
                 }
                 if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    if self.dragging_dim_text.take().is_some() {
+                    if self.dragging_endpoint.take().is_some() {
+                        self.endpoint_drag_pushed = false;
+                        self.cmd_log.push("ストレッチしました。".into());
+                    } else if self.dragging_dim_text.take().is_some() {
                         self.dim_text_drag_pushed = false;
                     } else if let (Some(start), Some(end)) = (self.drag_select_start.take(), response.interact_pointer_pos()) {
                         if (end - start).length() > 4.0 {
@@ -3212,6 +3319,11 @@ impl eframe::App for CadApp {
             if let Some(w) = hover_world {
                 hover_world = Some(self.apply_ortho(w));
             }
+            if self.active_snap.is_none() {
+                if let (Some(step), Some(w)) = (self.grid_step, hover_world) {
+                    hover_world = Some(Vec2 { x: (w.x / step).round() * step, y: (w.y / step).round() * step });
+                }
+            }
 
             if response.clicked_by(egui::PointerButton::Secondary) {
                 self.pending_point = None;
@@ -3239,8 +3351,8 @@ impl eframe::App for CadApp {
                     }
                 }
             }
-            if response.clicked_by(egui::PointerButton::Primary) && !ctrl_down {
-                if let Some(pt) = hover_world {
+            if (response.clicked_by(egui::PointerButton::Primary) || self.queued_click.is_some()) && !ctrl_down {
+                if let Some(pt) = self.queued_click.take().or(hover_world) {
                     match self.tool {
                         ToolMode::Select => {
                             let hit = self.entities.iter().find(|e| self.layer_visible(&e.layer) && match &e.kind {
@@ -3261,6 +3373,8 @@ impl eframe::App for CadApp {
                                 }
                                 EntityKind::Text { pos, .. } => (pt.x - pos.x).hypot(pt.y - pos.y) <= snap_tol * 3.0,
                                 EntityKind::RadiusDim { center, point } => dist_to_segment(pt, *center, *point) <= snap_tol,
+                                EntityKind::DiameterDim { center, point } => dist_to_segment(pt, Vec2 { x: 2.0 * center.x - point.x, y: 2.0 * center.y - point.y }, *point) <= snap_tol,
+                                EntityKind::AngleDim { vertex, .. } => (pt.x - vertex.x).hypot(pt.y - vertex.y) <= snap_tol * 3.0,
                                 _ => false,
                             }).map(|e| e.id.clone());
                             if shift_down {
@@ -3341,7 +3455,7 @@ impl eframe::App for CadApp {
                                         let len = dir.x.hypot(dir.y).max(1e-9);
                                         ((-dir.y / len) * (pt.x - origin.x) + (dir.x / len) * (pt.y - origin.y)).abs() <= snap_tol
                                     }
-                                    EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => false,
+                                    EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } | EntityKind::DiameterDim { .. } | EntityKind::AngleDim { .. } => false,
                                 }).map(|e| e.id.clone());
                                 if let Some(id) = hit {
                                     self.selected_ids = vec![id.clone()];
@@ -3473,6 +3587,41 @@ impl eframe::App for CadApp {
                                 } else {
                                     self.fillet_first = Some(id);
                                 }
+                            }
+                        }
+                        ToolMode::DiameterDim => {
+                            let hit = self.entities.iter().find_map(|e| match &e.kind {
+                                EntityKind::Circle { center, radius }
+                                    if ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol * 2.0 =>
+                                {
+                                    Some((*center, *radius))
+                                }
+                                _ => None,
+                            });
+                            if let Some((center, radius)) = hit {
+                                let dx = pt.x - center.x;
+                                let dy = pt.y - center.y;
+                                let len = dx.hypot(dy).max(1e-9);
+                                let point = Vec2 { x: center.x + dx / len * radius, y: center.y + dy / len * radius };
+                                self.push_undo();
+                                let id = self.next_entity_id();
+                                self.entities.push(Entity { id, layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::DiameterDim { center, point } });
+                                self.cmd_log.push(format!("直径寸法 φ{} を追加しました。", trim_num(radius * 2.0)));
+                            } else {
+                                self.cmd_log.push("直径寸法: 円の円周をクリックしてください。".into());
+                            }
+                        }
+                        ToolMode::AngleDim => {
+                            self.angle_points.push(pt);
+                            if self.angle_points.len() == 3 {
+                                let (vertex, p1, p2) = (self.angle_points[0], self.angle_points[1], self.angle_points[2]);
+                                self.angle_points.clear();
+                                self.push_undo();
+                                let id = self.next_entity_id();
+                                self.entities.push(Entity { id, layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::AngleDim { vertex, p1, p2 } });
+                                self.cmd_log.push("角度寸法を追加しました。".into());
+                            } else {
+                                self.cmd_log.push(format!("角度寸法: あと{}点クリックしてください。", 3 - self.angle_points.len()));
                             }
                         }
                         ToolMode::RadiusDim => {
@@ -3618,6 +3767,21 @@ impl eframe::App for CadApp {
                                 "倍率を入力してEnter。"
                             }.into());
                         }
+                        ToolMode::CopyBase => {
+                            let ents: Vec<Entity> = self.entities.iter().filter(|e| self.selected_ids.contains(&e.id)).cloned().collect();
+                            if ents.is_empty() {
+                                self.cmd_log.push("起点コピー: 先に要素を選択してください。".into());
+                                self.tool = ToolMode::Select;
+                            } else {
+                                self.clipboard_anchor = pt;
+                                if let Ok(json) = serde_json::to_string(&ents) {
+                                    ui.ctx().copy_text(json);
+                                }
+                                self.cmd_log.push(format!("{}件を起点指定でコピーしました。Ctrl+Vで貼り付け位置をクリックしてください。", ents.len()));
+                                self.clipboard_entities = ents;
+                                self.tool = ToolMode::Select;
+                            }
+                        }
                         ToolMode::Paste => {
                             let dx = pt.x - self.clipboard_anchor.x;
                             let dy = pt.y - self.clipboard_anchor.y;
@@ -3724,6 +3888,43 @@ impl eframe::App for CadApp {
                             egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) - perp * 9.0,
                             egui::Align2::CENTER_CENTER,
                             format!("R{r:.1}"),
+                            egui::FontId::proportional(13.0),
+                            color,
+                        );
+                    }
+                    EntityKind::DiameterDim { center, point } => {
+                        let a = self.to_screen(rect, Vec2 { x: 2.0 * center.x - point.x, y: 2.0 * center.y - point.y });
+                        let b = self.to_screen(rect, *point);
+                        painter.line_segment([a, b], stroke);
+                        let dir = (b - a) / (b - a).length().max(1.0);
+                        let perp = egui::vec2(-dir.y, dir.x);
+                        for (tip, d) in [(b, dir), (a, -dir)] {
+                            let base = tip - d * 11.0;
+                            painter.add(egui::Shape::convex_polygon(vec![tip, base + perp * 3.2, base - perp * 3.2], color, egui::Stroke::NONE));
+                        }
+                        let r = (point.x - center.x).hypot(point.y - center.y);
+                        let c = self.to_screen(rect, *center);
+                        painter.text(c - perp * 9.0, egui::Align2::CENTER_CENTER, format!("φ{:.1}", r * 2.0), egui::FontId::proportional(13.0), color);
+                    }
+                    EntityKind::AngleDim { vertex, p1, p2 } => {
+                        let v = self.to_screen(rect, *vertex);
+                        let a1 = (p1.y - vertex.y).atan2(p1.x - vertex.x);
+                        let a2 = (p2.y - vertex.y).atan2(p2.x - vertex.x);
+                        let mut diff = a2 - a1;
+                        while diff > std::f64::consts::PI { diff -= 2.0 * std::f64::consts::PI; }
+                        while diff < -std::f64::consts::PI { diff += 2.0 * std::f64::consts::PI; }
+                        let radius_px = 42.0f32;
+                        let mut pts = Vec::new();
+                        for i in 0..=24 {
+                            let a = a1 + diff * (i as f64 / 24.0);
+                            pts.push(egui::pos2(v.x + radius_px * a.cos() as f32, v.y - radius_px * a.sin() as f32));
+                        }
+                        painter.add(egui::Shape::line(pts, stroke));
+                        let mid_a = a1 + diff * 0.5;
+                        painter.text(
+                            egui::pos2(v.x + (radius_px + 14.0) * mid_a.cos() as f32, v.y - (radius_px + 14.0) * mid_a.sin() as f32),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{:.1}°", diff.abs().to_degrees()),
                             egui::FontId::proportional(13.0),
                             color,
                         );
@@ -3852,7 +4053,7 @@ impl eframe::App for CadApp {
                                         painter.line_segment([a, b], preview);
                                     }
                                 }
-                                EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } => {}
+                                EntityKind::Dimension { .. } | EntityKind::Text { .. } | EntityKind::RadiusDim { .. } | EntityKind::DiameterDim { .. } | EntityKind::AngleDim { .. } => {}
                             }
                         }
                     }
@@ -3923,7 +4124,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.14（Enter繰り返し修正）",
+        "Manual-CAD v1.15（起点コピー）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

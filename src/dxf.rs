@@ -216,6 +216,43 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
                 w.i(72, 1);
                 w.f(11, mx); w.f(21, my); w.f(31, 0.0);
             }
+            EntityKind::DiameterDim { center, point } => {
+                let other = Vec2 { x: 2.0 * center.x - point.x, y: 2.0 * center.y - point.y };
+                line(&mut w, other, *point);
+                let r = (point.x - center.x).hypot(point.y - center.y);
+                w.pair(0, "TEXT");
+                common(&mut w);
+                w.f(10, center.x); w.f(20, center.y); w.f(30, 0.0);
+                w.f(40, 3.5);
+                w.pair(1, &format!("%%C{:.1}", r * 2.0));
+                w.pair(7, "STANDARD");
+                w.i(72, 1);
+                w.f(11, center.x); w.f(21, center.y); w.f(31, 0.0);
+            }
+            EntityKind::AngleDim { vertex, p1, p2 } => {
+                let a1 = (p1.y - vertex.y).atan2(p1.x - vertex.x);
+                let a2 = (p2.y - vertex.y).atan2(p2.x - vertex.x);
+                let mut diff = a2 - a1;
+                while diff > std::f64::consts::PI { diff -= 2.0 * std::f64::consts::PI; }
+                while diff < -std::f64::consts::PI { diff += 2.0 * std::f64::consts::PI; }
+                w.pair(0, "ARC");
+                common(&mut w);
+                w.f(10, vertex.x); w.f(20, vertex.y); w.f(30, 0.0);
+                w.f(40, 15.0);
+                w.f(50, a1.to_degrees());
+                w.f(51, (a1 + diff).to_degrees());
+                let mid_a = a1 + diff * 0.5;
+                let tx = vertex.x + 20.0 * mid_a.cos();
+                let ty = vertex.y + 20.0 * mid_a.sin();
+                w.pair(0, "TEXT");
+                common(&mut w);
+                w.f(10, tx); w.f(20, ty); w.f(30, 0.0);
+                w.f(40, 3.5);
+                w.pair(1, &format!("{:.1}%%D", diff.abs().to_degrees()));
+                w.pair(7, "STANDARD");
+                w.i(72, 1);
+                w.f(11, tx); w.f(21, ty); w.f(31, 0.0);
+            }
             EntityKind::Text { pos, height, text } => {
                 w.pair(0, "TEXT");
                 common(&mut w);
