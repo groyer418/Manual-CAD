@@ -187,6 +187,7 @@ struct CadApp {
     ai_base_url: String,
     ai_prompt: String,
     ime_composing: bool,
+    last_command: Option<String>,
     ai_status: String,
     ai_rx: Option<std::sync::mpsc::Receiver<Result<Vec<Entity>, String>>>,
     current_path: Option<std::path::PathBuf>,
@@ -431,6 +432,7 @@ impl Default for CadApp {
             ai_base_url: load_ai_settings().3,
             ai_prompt: String::new(),
             ime_composing: false,
+            last_command: None,
             ai_status: String::new(),
             ai_rx: None,
             current_path: None,
@@ -1580,14 +1582,18 @@ impl CadApp {
     fn execute_command(&mut self) {
         let raw = self.command_input.trim().to_string();
         if raw.is_empty() {
-            match self.tool {
-                ToolMode::Line => {
-                    self.pending_point = None;
-                    self.tool = ToolMode::Select;
-                }
-                _ => {}
+            // Enter空入力で直前のコマンドを繰り返す
+            if let Some(last) = self.last_command.clone() {
+                self.command_input = last;
+                self.execute_command();
+            } else if self.tool == ToolMode::Line {
+                self.pending_point = None;
+                self.tool = ToolMode::Select;
             }
             return;
+        }
+        if raw.chars().next().map_or(false, |c| c.is_ascii_alphabetic()) {
+            self.last_command = Some(raw.clone());
         }
         self.cmd_history.push(raw.clone());
         self.history_idx = None;
@@ -2368,8 +2374,15 @@ impl eframe::App for CadApp {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::O)) {
             self.open_file();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && ctx.memory(|m| m.focused().is_none()) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete))
+            && (ctx.memory(|m| m.focused().is_none()) || self.command_input.is_empty())
+            && !self.show_ai_window && !self.show_parts_window && self.radius_edit.is_none()
+        {
             self.delete_selected();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && ctx.memory(|m| m.focused().is_none()) {
+            self.command_input.clear();
+            self.execute_command();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.tool = ToolMode::Select;
@@ -2845,7 +2858,13 @@ impl eframe::App for CadApp {
                 edit_rect,
                 egui::TextEdit::singleline(&mut self.command_input).desired_width(edit_rect.width()),
             );
-            if self.focus_command {
+            // 作図でフォーカスが外れてもコマンド窓へ戻す（他窓の入力中は奪わない）
+            if self.focus_command
+                || (ctx.memory(|m| m.focused().is_none())
+                    && !self.show_ai_window
+                    && !self.show_parts_window
+                    && self.radius_edit.is_none())
+            {
                 resp.request_focus();
                 self.focus_command = false;
             }
@@ -3570,7 +3589,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.11（延長・線統合）",
+        "Manual-CAD v1.12（Enter繰り返し）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
