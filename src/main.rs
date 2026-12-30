@@ -1022,6 +1022,32 @@ impl CadApp {
     }
 
     fn activate_tool(&mut self, mode: ToolMode) {
+        // ボタンで始めたコマンドもEnter繰り返しの対象にする
+        let cmd = match mode {
+            ToolMode::Line => Some("L"),
+            ToolMode::XLine => Some("XL"),
+            ToolMode::Circle => Some("C"),
+            ToolMode::Rect => Some("REC"),
+            ToolMode::RectCenter => Some("CREC"),
+            ToolMode::Trim => Some("TR"),
+            ToolMode::Extend => Some("EX"),
+            ToolMode::Dimension => Some("DIM"),
+            ToolMode::RadiusDim => Some("RDIM"),
+            ToolMode::Fillet => Some("F"),
+            ToolMode::Chamfer => Some("CHA"),
+            ToolMode::Offset => Some("O"),
+            ToolMode::Move => Some("M"),
+            ToolMode::Copy => Some("CO"),
+            ToolMode::Rotate => Some("RO"),
+            ToolMode::Scale => Some("SC"),
+            ToolMode::Mirror => Some("MI"),
+            ToolMode::PointSym => Some("PS"),
+            ToolMode::CircularArray => Some("CA"),
+            _ => None,
+        };
+        if let Some(c) = cmd {
+            self.last_command = Some(c.to_string());
+        }
         if mode == ToolMode::Offset {
             self.start_offset(None);
             return;
@@ -3074,7 +3100,7 @@ impl eframe::App for CadApp {
                     }
                 }
             }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.execute_command();
                 resp.request_focus();
             }
@@ -3897,7 +3923,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.13（コピー貼り付け）",
+        "Manual-CAD v1.14（Enter繰り返し修正）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
