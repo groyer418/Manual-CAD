@@ -320,17 +320,18 @@ fn ai_generate(provider: String, base_url: String, api_key: String, model: Strin
     let instruction = [
         "あなたは2D CADの図面コード生成器です。単位mm、X右・Y上。次の形式の要素JSON配列だけを返してください。説明文やコードフェンスは禁止。",
         "要素形式の例: {\"id\":\"e1\",\"layer\":\"OUTLINE\",\"color_override\":null,\"linetype_override\":null,\"locked\":false,\"kind\":{\"type\":\"line\",\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":100,\"y\":0}}}",
-        "kindの種類: line{start,end} / x_line{origin,dir} / circle{center,radius} / arc{center,radius,start_angle,end_angle}（角度rad、反時計回り） / dimension{start,end,offset}",
+        "kindの種類: line{start,end} / x_line{origin,dir} / circle{center,radius} / arc{center,radius,start_angle,end_angle}（角度rad、反時計回り） / dimension{start,end,offset} / radius_dim{center,point} / diameter_dim{center,point} / angle_dim{vertex,p1,p2}",
         "layer: OUTLINE(外形) / CENTER(中心線) / PROJ(投影線) / DIM(寸法) / HIDDEN(隠れ線)。直径指定はradius=直径/2に換算。全座標を数値で書く。idは重複させない。",
-        &format!("現在の図面要素: {}", current_json),
+        &if current_json == "[]" { "現在の図面要素: なし".to_string() } else { format!("現在の図面要素: {}", current_json) },
         &format!("指示: {}", prompt),
-        "指示を反映した図面全体の要素JSON配列を返してください。",
+        "寸法の指示がある場合は必ずdimension要素を追加すること。寸法線は図形や他の線と重ならない位置に置く: 外形寸法は図形の外側15〜30mm離し、複数の寸法線はoffsetを15mmずつずらして段違いにする。穴には直径寸法(diameter_dim)か半径寸法(radius_dim)を付け、穴位置は中心座標の寸法で示す。",
+        "指示を反映した図面全体の要素JSON配列を返してください。指示された追加・変更を省略しないこと。",
     ].join("\n");
     let is_gemini = provider == "Gemini";
     let (body, url, auth_header) = if is_gemini {
         (serde_json::json!({
             "contents": [{"parts": [{"text": instruction}]}],
-            "generationConfig": {"temperature": 0.2}
+            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json", "maxOutputTokens": 16384, "thinkingConfig": {"thinkingLevel": "minimal"}}
         }),
         format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model.trim()),
         format!("x-goog-api-key: {}", api_key.trim()))
@@ -3858,7 +3859,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.16（寸法文字位置）",
+        "Manual-CAD v1.17（AI高速化）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

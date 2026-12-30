@@ -4,9 +4,14 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v1.16 画面](docs/Manual-CAD-v1.16-ss.png)
+![Manual-CAD v1.17 画面](docs/Manual-CAD-v1.17-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v1.16.exe](releases/Manual-CAD-v1.16.exe)
+ビルド済みEXE: [Manual-CAD-v1.17.exe](releases/Manual-CAD-v1.17.exe)
+
+## v1.17
+
+- AI連携の高速化（思考量最小・JSON応答）
+- AI指示文強化（寸法追加・重ならない配置）
 
 ## v1.16
 
