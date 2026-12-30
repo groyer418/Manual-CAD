@@ -74,7 +74,13 @@ pub enum EntityKind {
     XLine { origin: Vec2, dir: Vec2 },
     Circle { center: Vec2, radius: f64 },
     Arc { center: Vec2, radius: f64, start_angle: f64, end_angle: f64 },
-    Dimension { start: Vec2, end: Vec2, offset: f64 },
+    Dimension {
+        start: Vec2,
+        end: Vec2,
+        offset: f64,
+        #[serde(default)]
+        text_offset: Option<Vec2>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +161,8 @@ struct CadApp {
     offset_target: Option<String>,
     focus_command: bool,
     drag_select_start: Option<egui::Pos2>,
+    dragging_dim_text: Option<String>,
+    dim_text_drag_pushed: bool,
     group_choice: [usize; 5],
     open_group: Option<usize>,
     array_cols: usize,
@@ -164,6 +172,14 @@ struct CadApp {
     array_count: usize,
     canvas_rect: egui::Rect,
     show_parts_window: bool,
+    show_ai_window: bool,
+    ai_provider: String,
+    ai_api_key: String,
+    ai_model: String,
+    ai_base_url: String,
+    ai_prompt: String,
+    ai_status: String,
+    ai_rx: Option<std::sync::mpsc::Receiver<Result<Vec<Entity>, String>>>,
     current_path: Option<std::path::PathBuf>,
     fillet_radius: f64,
     chamfer_dist: f64,
@@ -212,6 +228,140 @@ fn save_part_library(parts: &[PartDef]) -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
+
+fn ai_settings_path() -> std::path::PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(appdata).join("Manual-CAD");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("ai_settings.json");
+    }
+    std::path::PathBuf::from("manual-cad-ai-settings.json")
+}
+fn ai_provider_defaults(provider: &str) -> (&'static str, &'static str) {
+    // (既定モデル, 既定ベースURL。Geminiは専用形式のため空)
+    match provider {
+        "Groq" => ("llama-3.3-70b-versatile", "https://api.groq.com/openai/v1"),
+        "Mistral" => ("mistral-small-latest", "https://api.mistral.ai/v1"),
+        "OpenRouter" => ("openrouter/free", "https://openrouter.ai/api/v1"),
+        "OpenAI互換（カスタム）" => ("", ""),
+        _ => ("gemini-3.5-flash", ""),
+    }
+}
+const AI_PROVIDERS: [&str; 5] = ["Gemini", "Groq", "Mistral", "OpenRouter", "OpenAI互換（カスタム）"];
+/// 戻り値: (プロバイダ, APIキー, モデル, ベースURL)。プロバイダごとに保存する。
+fn load_ai_settings() -> (String, String, String, String) {
+    load_ai_settings_for(None)
+}
+fn load_ai_settings_for(want: Option<&str>) -> (String, String, String, String) {
+    let mut provider = "Gemini".to_string();
+    let mut saved: Option<serde_json::Value> = None;
+    if let Ok(text) = std::fs::read_to_string(ai_settings_path()) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(p) = v.get("provider").and_then(|x| x.as_str()) { provider = p.to_string(); }
+            if let Some(w) = want { provider = w.to_string(); }
+            saved = v.get("providers").and_then(|m| m.get(&provider)).cloned();
+            // 旧形式（単一キー）からの移行
+            if saved.is_none() && provider == "Gemini" {
+                if let (Some(k), Some(m)) = (v.get("api_key"), v.get("model")) {
+                    saved = Some(serde_json::json!({"api_key": k, "model": m, "base_url": ""}));
+                }
+            }
+        }
+    }
+    if let Some(w) = want { provider = w.to_string(); }
+    let (def_model, def_base) = ai_provider_defaults(&provider);
+    let get = |k: &str| saved.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let model = get("model");
+    let base = get("base_url");
+    (provider, get("api_key"),
+     if model.is_empty() { def_model.to_string() } else { model },
+     if base.is_empty() { def_base.to_string() } else { base })
+}
+fn save_ai_settings(provider: &str, key: &str, model: &str, base_url: &str) {
+    let mut root = std::fs::read_to_string(ai_settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    root["provider"] = serde_json::json!(provider);
+    if !root.get("providers").map(|v| v.is_object()).unwrap_or(false) {
+        root["providers"] = serde_json::json!({});
+    }
+    root["providers"][provider] = serde_json::json!({"api_key": key, "model": model, "base_url": base_url});
+    let _ = std::fs::write(ai_settings_path(), root.to_string());
+}
+/// AI APIへ指示を送り、図面要素JSON配列を受け取る（試作）。Gemini専用形式とOpenAI互換形式に対応。
+/// 通信はWindows標準のcurl.exeを使う（追加依存なし）。
+fn ai_generate(provider: String, base_url: String, api_key: String, model: String, prompt: String, current_json: String) -> Result<Vec<Entity>, String> {
+    let instruction = [
+        "あなたは2D CADの図面コード生成器です。単位mm、X右・Y上。次の形式の要素JSON配列だけを返してください。説明文やコードフェンスは禁止。",
+        "要素形式の例: {\"id\":\"e1\",\"layer\":\"OUTLINE\",\"color_override\":null,\"linetype_override\":null,\"locked\":false,\"kind\":{\"type\":\"line\",\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":100,\"y\":0}}}",
+        "kindの種類: line{start,end} / x_line{origin,dir} / circle{center,radius} / arc{center,radius,start_angle,end_angle}（角度rad、反時計回り） / dimension{start,end,offset}",
+        "layer: OUTLINE(外形) / CENTER(中心線) / PROJ(投影線) / DIM(寸法) / HIDDEN(隠れ線)。直径指定はradius=直径/2に換算。全座標を数値で書く。idは重複させない。",
+        &format!("現在の図面要素: {}", current_json),
+        &format!("指示: {}", prompt),
+        "指示を反映した図面全体の要素JSON配列を返してください。",
+    ].join("\n");
+    let is_gemini = provider == "Gemini";
+    let (body, url, auth_header) = if is_gemini {
+        (serde_json::json!({
+            "contents": [{"parts": [{"text": instruction}]}],
+            "generationConfig": {"temperature": 0.2}
+        }),
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model.trim()),
+        format!("x-goog-api-key: {}", api_key.trim()))
+    } else {
+        (serde_json::json!({
+            "model": model.trim(),
+            "messages": [{"role": "user", "content": instruction}],
+            "temperature": 0.2
+        }),
+        format!("{}/chat/completions", base_url.trim().trim_end_matches('/')),
+        format!("Authorization: Bearer {}", api_key.trim()))
+    };
+    let dir = std::env::temp_dir();
+    let body_path = dir.join("manual-cad-ai-body.json");
+    std::fs::write(&body_path, body.to_string()).map_err(|e| e.to_string())?;
+    let output = std::process::Command::new("curl.exe")
+        .args(["-sS", "--max-time", "120", "-X", "POST", &url,
+               "-H", "Content-Type: application/json",
+               "-H", &auth_header,
+               "--data-binary", &format!("@{}", body_path.display())])
+        .output()
+        .map_err(|e| format!("curl.exeを実行できません: {}", e))?;
+    let _ = std::fs::remove_file(&body_path);
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| format!("API応答を解析できません: {}", &text.chars().take(200).collect::<String>()))?;
+    if let Some(err) = v.get("error") {
+        let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("不明なエラー");
+        return Err(format!("{} APIエラー: {}", provider, msg));
+    }
+    let reply_owned: String = if is_gemini {
+        v.pointer("/candidates/0/content/parts/0/text").and_then(|t| t.as_str()).unwrap_or("").to_string()
+    } else {
+        v.pointer("/choices/0/message/content").and_then(|t| t.as_str()).unwrap_or("").to_string()
+    };
+    if reply_owned.is_empty() {
+        return Err("API応答に本文がありません".to_string());
+    }
+    let reply = reply_owned.as_str();
+    let cleaned = reply.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    let entities: Vec<Entity> = serde_json::from_str(cleaned)
+        .map_err(|e| format!("図面JSONの解析に失敗: {}", e))?;
+    // 検証: ID重複・座標の有限性
+    let mut ids = std::collections::HashSet::new();
+    for e in &entities {
+        if !ids.insert(e.id.clone()) { return Err(format!("IDが重複しています: {}", e.id)); }
+        let finite = match &e.kind {
+            EntityKind::Line { start, end } => start.x.is_finite() && start.y.is_finite() && end.x.is_finite() && end.y.is_finite(),
+            EntityKind::Circle { center, radius } => center.x.is_finite() && center.y.is_finite() && radius.is_finite() && *radius > 0.0,
+            _ => true,
+        };
+        if !finite { return Err(format!("不正な座標・半径があります: {}", e.id)); }
+    }
+    Ok(entities)
+}
+
 impl Default for CadApp {
     fn default() -> Self {
         let layers = vec![
@@ -219,6 +369,7 @@ impl Default for CadApp {
             LayerDef { name: "CENTER".into(), color: [255, 110, 110], visible: true, locked: false, linetype: LineType::Center },
             LayerDef { name: "PROJ".into(), color: [130, 190, 255], visible: true, locked: false, linetype: LineType::Phantom },
             LayerDef { name: "DIM".into(), color: [255, 220, 110], visible: true, locked: false, linetype: LineType::Solid },
+            LayerDef { name: "HIDDEN".into(), color: [200, 200, 200], visible: true, locked: false, linetype: LineType::Dashed },
         ];
         let entities = vec![
             Entity { id: "e1".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 } } },
@@ -227,8 +378,8 @@ impl Default for CadApp {
             Entity { id: "e4".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 0.0 } } },
             Entity { id: "c1".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 1.0, y: 0.0 } } },
             Entity { id: "c2".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 0.0, y: 1.0 } } },
-            Entity { id: "d1".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0 } },
-            Entity { id: "d2".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 }, offset: -15.0 } },
+            Entity { id: "d1".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0, text_offset: None } },
+            Entity { id: "d2".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 }, offset: -15.0, text_offset: None } },
         ];
         let default_parts = vec![PartDef {
             name: "M6穴マーク".into(),
@@ -258,6 +409,8 @@ impl Default for CadApp {
             offset_target: None,
             focus_command: false,
             drag_select_start: None,
+            dragging_dim_text: None,
+            dim_text_drag_pushed: false,
             group_choice: [0, 0, 0, 0, 0],
             open_group: None,
             array_cols: 3,
@@ -267,6 +420,14 @@ impl Default for CadApp {
             array_count: 6,
             canvas_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
             show_parts_window: false,
+            show_ai_window: false,
+            ai_provider: load_ai_settings().0,
+            ai_api_key: load_ai_settings().1,
+            ai_model: load_ai_settings().2,
+            ai_base_url: load_ai_settings().3,
+            ai_prompt: String::new(),
+            ai_status: String::new(),
+            ai_rx: None,
             current_path: None,
             fillet_radius: 5.0,
             chamfer_dist: 5.0,
@@ -858,10 +1019,11 @@ impl CadApp {
                 };
                 EntityKind::Arc { center: map(*center), radius: *radius, start_angle: a, end_angle: b }
             }
-            EntityKind::Dimension { start, end, offset } => EntityKind::Dimension {
+            EntityKind::Dimension { start, end, offset, text_offset } => EntityKind::Dimension {
                 start: map(*start),
                 end: map(*end),
                 offset: if flip_arc { -*offset } else { *offset },
+                text_offset: *text_offset,
             },
         };
         Entity {
@@ -1039,6 +1201,7 @@ impl CadApp {
             return;
         }
 
+        self.push_undo();
         self.entities.retain(|e| {
             !(e.layer == "DIM" && !e.locked && e.id.starts_with("autodim_"))
         });
@@ -1053,6 +1216,7 @@ impl CadApp {
                 start: Vec2 { x: min_x, y: min_y },
                 end: Vec2 { x: max_x, y: min_y },
                 offset: -15.0,
+                text_offset: None,
             },
         });
         self.entities.push(Entity {
@@ -1065,9 +1229,176 @@ impl CadApp {
                 start: Vec2 { x: max_x, y: min_y },
                 end: Vec2 { x: max_x, y: max_y },
                 offset: -15.0,
+                text_offset: None,
             },
         });
         self.cmd_log.push("AUTODIM: 外形の幅・高さ寸法を生成しました。".into());
+    }
+
+
+    /// 隠れ線を自動作図する（直方体＋円柱穴の範囲）。
+    /// 選択中: 選択要素（線分・円・円弧）を破線の隠れ線として複写。
+    /// 未選択: 図面を面（ビュー）に分け、投影でそろった面同士で対応を取る。
+    ///   片方の面の円（穴）の両端・内側の縦横線（段差・溝の稜線）を、
+    ///   もう片方の面へ投影した位置に、既存線が無ければ破線で補完する。
+    ///   1面しか無い場合は円から縦横の隠れ線を生成する。
+    /// 前回の自動生成分（autohidden_）は置き換える。Ctrl+Zで戻せる。
+    fn generate_hidden_lines(&mut self) {
+        if !self.layers.iter().any(|l| l.name == "HIDDEN") {
+            self.layers.push(LayerDef { name: "HIDDEN".into(), color: [200, 200, 200], visible: true, locked: false, linetype: LineType::Dashed });
+        }
+        let mut kinds: Vec<EntityKind> = Vec::new();
+        if !self.selected_ids.is_empty() {
+            for e in &self.entities {
+                if self.selected_ids.contains(&e.id) && e.layer != "HIDDEN" {
+                    match &e.kind {
+                        EntityKind::Line { .. } | EntityKind::Circle { .. } | EntityKind::Arc { .. } => kinds.push(e.kind.clone()),
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            // 面の検出: 線分・円の外接矩形が重なるものを同じ面にまとめる
+            struct View { min_x: f64, max_x: f64, min_y: f64, max_y: f64, circles: Vec<(Vec2, f64)>, inner_x: Vec<f64>, inner_y: Vec<f64> }
+            let mut boxes: Vec<(f64, f64, f64, f64, Option<(Vec2, f64)>, Option<(Vec2, Vec2)>)> = Vec::new();
+            for e in &self.entities {
+                if ["DIM", "CENTER", "HIDDEN", "PROJ"].contains(&e.layer.as_str()) || e.id.starts_with("autohidden_") { continue; }
+                match &e.kind {
+                    EntityKind::Line { start, end } => boxes.push((start.x.min(end.x), start.x.max(end.x), start.y.min(end.y), start.y.max(end.y), None, Some((*start, *end)))),
+                    EntityKind::Circle { center, radius } => boxes.push((center.x - radius, center.x + radius, center.y - radius, center.y + radius, Some((*center, *radius)), None)),
+                    _ => {}
+                }
+            }
+            let mut views: Vec<View> = Vec::new();
+            let mut assigned: Vec<Vec<usize>> = Vec::new();
+            for (i, b) in boxes.iter().enumerate() {
+                let mut hit: Option<usize> = None;
+                for (vi, v) in views.iter().enumerate() {
+                    if b.0 <= v.max_x + 0.6 && b.1 >= v.min_x - 0.6 && b.2 <= v.max_y + 0.6 && b.3 >= v.min_y - 0.6 { hit = Some(vi); break; }
+                }
+                match hit {
+                    Some(vi) => {
+                        let v = &mut views[vi];
+                        v.min_x = v.min_x.min(b.0); v.max_x = v.max_x.max(b.1);
+                        v.min_y = v.min_y.min(b.2); v.max_y = v.max_y.max(b.3);
+                        assigned[vi].push(i);
+                    }
+                    None => {
+                        views.push(View { min_x: b.0, max_x: b.1, min_y: b.2, max_y: b.3, circles: Vec::new(), inner_x: Vec::new(), inner_y: Vec::new() });
+                        assigned.push(vec![i]);
+                    }
+                }
+            }
+            // 面が広がって隣と重なった場合の再統合（1回だけ）
+            let mut merged = true;
+            while merged {
+                merged = false;
+                'outer: for i in 0..views.len() {
+                    for j in (i + 1)..views.len() {
+                        let (a, b) = (&views[i], &views[j]);
+                        if a.min_x <= b.max_x + 0.6 && a.max_x >= b.min_x - 0.6 && a.min_y <= b.max_y + 0.6 && a.max_y >= b.min_y - 0.6 {
+                            let bv = views.remove(j);
+                            let ba = assigned.remove(j);
+                            let av = &mut views[i];
+                            av.min_x = av.min_x.min(bv.min_x); av.max_x = av.max_x.max(bv.max_x);
+                            av.min_y = av.min_y.min(bv.min_y); av.max_y = av.max_y.max(bv.max_y);
+                            assigned[i].extend(ba);
+                            merged = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            for (vi, idxs) in assigned.iter().enumerate() {
+                let (vx0, vx1, vy0, vy1) = (views[vi].min_x, views[vi].max_x, views[vi].min_y, views[vi].max_y);
+                for &i in idxs {
+                    if let Some(c) = boxes[i].4 { views[vi].circles.push(c); }
+                    if let Some((s, e)) = boxes[i].5 {
+                        if (s.x - e.x).abs() < 0.01 && s.x > vx0 + 0.6 && s.x < vx1 - 0.6 { views[vi].inner_x.push(s.x); }
+                        if (s.y - e.y).abs() < 0.01 && s.y > vy0 + 0.6 && s.y < vy1 - 0.6 { views[vi].inner_y.push(s.y); }
+                    }
+                }
+            }
+            // 既存線（自動分を除く）: 同じ位置にあれば補完不要
+            let existing: Vec<(Vec2, Vec2)> = self.entities.iter()
+                .filter(|e| !e.id.starts_with("autohidden_"))
+                .filter_map(|e| if let EntityKind::Line { start, end } = &e.kind { Some((*start, *end)) } else { None })
+                .collect();
+            let covered_v = |x: f64, y0: f64, y1: f64| existing.iter().any(|(s, e)| {
+                (s.x - x).abs() <= 0.6 && (e.x - x).abs() <= 0.6
+                    && s.y.min(e.y) <= y0 + (y1 - y0) * 0.25 && s.y.max(e.y) >= y1 - (y1 - y0) * 0.25
+            });
+            let covered_h = |y: f64, x0: f64, x1: f64| existing.iter().any(|(s, e)| {
+                (s.y - y).abs() <= 0.6 && (e.y - y).abs() <= 0.6
+                    && s.x.min(e.x) <= x0 + (x1 - x0) * 0.25 && s.x.max(e.x) >= x1 - (x1 - x0) * 0.25
+            });
+            let mut cand_v: Vec<(f64, f64, f64)> = Vec::new(); // x, y0, y1
+            let mut cand_h: Vec<(f64, f64, f64)> = Vec::new(); // y, x0, x1
+            if views.len() >= 2 {
+                for a in 0..views.len() {
+                    for b in 0..views.len() {
+                        if a == b { continue; }
+                        let (va, vb) = (&views[a], &views[b]);
+                        let x_overlap = va.max_x.min(vb.max_x) - va.min_x.max(vb.min_x);
+                        let y_overlap = va.max_y.min(vb.max_y) - va.min_y.max(vb.min_y);
+                        let x_aligned = x_overlap > 0.5 * (va.max_x - va.min_x).min(vb.max_x - vb.min_x) && y_overlap <= 0.6;
+                        let y_aligned = y_overlap > 0.5 * (va.max_y - va.min_y).min(vb.max_y - vb.min_y) && x_overlap <= 0.6;
+                        if x_aligned {
+                            let mut xs: Vec<f64> = va.inner_x.clone();
+                            for (c, r) in &va.circles { xs.push(c.x - r); xs.push(c.x + r); }
+                            for x in xs {
+                                if x > vb.min_x + 0.6 && x < vb.max_x - 0.6 && !covered_v(x, vb.min_y, vb.max_y) {
+                                    cand_v.push((x, vb.min_y, vb.max_y));
+                                }
+                            }
+                        }
+                        if y_aligned {
+                            let mut ys: Vec<f64> = va.inner_y.clone();
+                            for (c, r) in &va.circles { ys.push(c.y - r); ys.push(c.y + r); }
+                            for y in ys {
+                                if y > vb.min_y + 0.6 && y < vb.max_y - 0.6 && !covered_h(y, vb.min_x, vb.max_x) {
+                                    cand_h.push((y, vb.min_x, vb.max_x));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if views.len() == 1 {
+                let v = &views[0];
+                for (c, r) in &v.circles {
+                    for x in [c.x - r, c.x + r] {
+                        if x > v.min_x + 0.6 && x < v.max_x - 0.6 && !covered_v(x, v.min_y, v.max_y) { cand_v.push((x, v.min_y, v.max_y)); }
+                    }
+                    for y in [c.y - r, c.y + r] {
+                        if y > v.min_y + 0.6 && y < v.max_y - 0.6 && !covered_h(y, v.min_x, v.max_x) { cand_h.push((y, v.min_x, v.max_x)); }
+                    }
+                }
+            }
+            cand_v.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
+            cand_v.dedup_by(|p, q| (p.0 - q.0).abs() <= 0.6 && (p.1 - q.1).abs() <= 0.6);
+            cand_h.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
+            cand_h.dedup_by(|p, q| (p.0 - q.0).abs() <= 0.6 && (p.1 - q.1).abs() <= 0.6);
+            for (x, y0, y1) in cand_v { kinds.push(EntityKind::Line { start: Vec2 { x, y: y0 }, end: Vec2 { x, y: y1 } }); }
+            for (y, x0, x1) in cand_h { kinds.push(EntityKind::Line { start: Vec2 { x: x0, y }, end: Vec2 { x: x1, y } }); }
+        }
+        if kinds.is_empty() {
+            self.cmd_log.push("隠れ線自動: 補完すべき隠れ線はありませんでした（作図済み、または対象なし）。".into());
+            return;
+        }
+        self.push_undo();
+        self.entities.retain(|e| !(e.layer == "HIDDEN" && !e.locked && e.id.starts_with("autohidden_")));
+        let n = kinds.len();
+        for (i, kind) in kinds.into_iter().enumerate() {
+            self.entities.push(Entity {
+                id: format!("autohidden_{}", i),
+                layer: "HIDDEN".into(),
+                color_override: None,
+                linetype_override: Some(LineType::Dashed),
+                locked: false,
+                kind,
+            });
+        }
+        self.cmd_log.push(format!("隠れ線自動: 漏れていた隠れ線{}件を破線で補完しました（画層「隠れ線」）。", n));
     }
 
     fn execute_command(&mut self) {
@@ -1133,6 +1464,9 @@ impl CadApp {
             "AUTODIM" => {
                 self.generate_outer_dims();
             }
+            "HL" | "HIDDEN" => {
+                self.generate_hidden_lines();
+            }
             "L" => { self.tool = ToolMode::Line; self.pending_point = None; }
             "XL" => { self.tool = ToolMode::XLine; self.pending_point = None; }
             "C" => { self.tool = ToolMode::Circle; self.pending_point = None; }
@@ -1192,6 +1526,32 @@ impl CadApp {
         Vec2 {
             x: ((p.x - rect.left() - self.pan.x) / self.zoom) as f64,
             y: -((p.y - rect.top() - self.pan.y) / self.zoom) as f64,
+        }
+    }
+
+    fn dimension_text_screen_pos(
+        &self,
+        rect: egui::Rect,
+        start: Vec2,
+        end: Vec2,
+        offset: f64,
+        text_offset: Option<Vec2>,
+    ) -> egui::Pos2 {
+        let (da, db) = dimension_line_points(start, end, offset);
+        let a = self.to_screen(rect, da);
+        let b = self.to_screen(rect, db);
+        let dir = (b - a) / (b - a).length().max(1.0);
+        let perp = egui::vec2(-dir.y, dir.x);
+        let mid = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        match text_offset {
+            Some(off) => {
+                let world_mid = Vec2 {
+                    x: (da.x + db.x) * 0.5 + off.x,
+                    y: (da.y + db.y) * 0.5 + off.y,
+                };
+                self.to_screen(rect, world_mid)
+            }
+            None => mid - perp * 9.0,
         }
     }
 
@@ -1598,6 +1958,7 @@ fn layer_display_name(name: &str) -> &str {
         "CENTER" => "中心線",
         "PROJ" => "投影線",
         "DIM" => "寸法",
+        "HIDDEN" => "隠れ線",
         other => other,
     }
 }
@@ -1628,6 +1989,26 @@ fn install_japanese_font(ctx: &egui::Context) {
 
 impl eframe::App for CadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.ai_rx {
+            match rx.try_recv() {
+                Ok(Ok(entities)) => {
+                    self.push_undo();
+                    let n = entities.len();
+                    self.entities = entities;
+                    self.selected_ids.clear();
+                    self.ai_status = format!("AI作図完了: {}件の要素を反映しました（Ctrl+Zで戻せます）。", n);
+                    self.cmd_log.push(self.ai_status.clone());
+                    self.ai_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.ai_status = e.clone();
+                    self.cmd_log.push(e);
+                    self.ai_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.ai_rx = None; }
+            }
+        }
         // 文字ずれ対策: フォント実測に依存しない固定寸法を全体へ適用する
         ctx.style_mut(|style| {
             style.spacing.interact_size.y = 26.0;
@@ -1745,6 +2126,10 @@ impl eframe::App for CadApp {
                 if tool_button(ui, false, "やり直し", "Ctrl+Y", IconKind::Redo).clicked() {
                     self.redo();
                 }
+                ui.separator();
+                if ui.add_sized([84.0, 58.0], egui::Button::new("隠れ線自動\nHL")).clicked() { self.generate_hidden_lines(); }
+                if ui.add_sized([84.0, 58.0], egui::Button::new("寸法自動\nAUTODIM")).clicked() { self.generate_outer_dims(); }
+                if ui.add_sized([84.0, 58.0], egui::Button::new("AI連携")).clicked() { self.show_ai_window = true; }
             });
             ui.separator();
             egui::ScrollArea::horizontal().max_height(96.0).show(ui, |ui| {
@@ -1781,7 +2166,9 @@ impl eframe::App for CadApp {
                     });
                     ui.horizontal(|ui| {
                         let active_name2 = self.active_layer.clone();
+                        let mut changed_linetype: Option<LineType> = None;
                         if let Some(l) = self.layers.iter_mut().find(|l| l.name == active_name2) {
+                            let prev_lt = l.linetype;
                             egui::ComboBox::from_id_salt("active_linetype")
                                 .selected_text(l.linetype.label())
                                 .width(150.0)
@@ -1790,7 +2177,48 @@ impl eframe::App for CadApp {
                                         ui.selectable_value(&mut l.linetype, lt, lt.label());
                                     }
                                 });
+                            if l.linetype != prev_lt {
+                                changed_linetype = Some(l.linetype);
+                            }
                             draw_linetype_preview(ui, l.linetype);
+                        }
+                        if let Some(new_lt) = changed_linetype {
+                            if !self.selected_ids.is_empty() {
+                                let has_override = self.entities.iter().any(|e| {
+                                    self.selected_ids.contains(&e.id)
+                                        && !e.locked
+                                        && !self.layer_locked(&e.layer)
+                                        && e.linetype_override.is_some()
+                                });
+                                if has_override {
+                                    self.push_undo();
+                                    let mut cleared = 0usize;
+                                    let selected = self.selected_ids.clone();
+                                    let locked_layers: Vec<String> = self.layers.iter().filter(|l| l.locked).map(|l| l.name.clone()).collect();
+                                    for e in &mut self.entities {
+                                        if selected.contains(&e.id)
+                                            && !e.locked
+                                            && !locked_layers.contains(&e.layer)
+                                            && e.linetype_override.is_some()
+                                        {
+                                            e.linetype_override = None;
+                                            cleared += 1;
+                                        }
+                                    }
+                                    self.cmd_log.push(format!(
+                                        "画層「{}」の線種を{}に変更しました（選択{}件の線種上書きを解除して追従）。",
+                                        layer_display_name(&active_name2),
+                                        new_lt.label(),
+                                        cleared
+                                    ));
+                                } else {
+                                    self.cmd_log.push(format!(
+                                        "画層「{}」の線種を{}に変更しました。",
+                                        layer_display_name(&active_name2),
+                                        new_lt.label()
+                                    ));
+                                }
+                            }
                         }
                         ui.add(egui::TextEdit::singleline(&mut self.new_layer_name).desired_width(70.0));
                         ui.color_edit_button_srgb(&mut self.new_layer_rgb);
@@ -1854,6 +2282,78 @@ impl eframe::App for CadApp {
         });
 
             });
+
+        if self.show_ai_window {
+            let mut open = true;
+            egui::Window::new("AI連携（試作）")
+                .open(&mut open)
+                .default_size([460.0, 340.0])
+                .show(ctx, |ui| {
+                    ui.label("指示文をAI APIへ送り、返ってきた図面JSONを作図します。現在の図面も一緒に送るので修正指示もできます。プロバイダごとにキーとモデルを保存します。");
+                    ui.horizontal(|ui| {
+                        ui.label("プロバイダ:");
+                        let before = self.ai_provider.clone();
+                        egui::ComboBox::from_id_salt("ai_provider")
+                            .selected_text(self.ai_provider.clone())
+                            .show_ui(ui, |ui| {
+                                for name in AI_PROVIDERS {
+                                    ui.selectable_value(&mut self.ai_provider, name.to_string(), name);
+                                }
+                            });
+                        if self.ai_provider != before {
+                            save_ai_settings(&before, &self.ai_api_key, &self.ai_model, &self.ai_base_url);
+                            let (_, k, m, b) = load_ai_settings_for(Some(&self.ai_provider.clone()));
+                            self.ai_api_key = k; self.ai_model = m; self.ai_base_url = b;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("APIキー:");
+                        ui.add(egui::TextEdit::singleline(&mut self.ai_api_key).password(true).desired_width(300.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("モデル:");
+                        ui.add(egui::TextEdit::singleline(&mut self.ai_model).desired_width(200.0));
+                    });
+                    if self.ai_provider != "Gemini" {
+                        ui.horizontal(|ui| {
+                            ui.label("ベースURL:");
+                            ui.add(egui::TextEdit::singleline(&mut self.ai_base_url).desired_width(300.0));
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("キーとモデルを保存").clicked() {
+                            save_ai_settings(&self.ai_provider, &self.ai_api_key, &self.ai_model, &self.ai_base_url);
+                            self.ai_status = "保存しました（%APPDATA%\\Manual-CAD\\ai_settings.json）。".into();
+                        }
+                    });
+                    ui.label("指示:");
+                    ui.add(egui::TextEdit::multiline(&mut self.ai_prompt).desired_width(430.0).desired_rows(4)
+                        .hint_text("例: 100x60の板を描き、四隅から10mm内側に直径6の穴をあけて"));
+                    let busy = self.ai_rx.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new(if busy { "送信中…" } else { "送信して作図" })).clicked() {
+                        if self.ai_api_key.trim().is_empty() {
+                            self.ai_status = "APIキーを入力してください（各プロバイダの無料枠キー）。".into();
+                        } else if self.ai_prompt.trim().is_empty() {
+                            self.ai_status = "指示を入力してください。".into();
+                        } else {
+                            save_ai_settings(&self.ai_provider, &self.ai_api_key, &self.ai_model, &self.ai_base_url);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.ai_rx = Some(rx);
+                            self.ai_status = format!("{}へ送信中…", self.ai_provider);
+                            let (provider, base, key, model, prompt) = (self.ai_provider.clone(), self.ai_base_url.clone(), self.ai_api_key.clone(), self.ai_model.clone(), self.ai_prompt.clone());
+                            let current = serde_json::to_string(&self.entities).unwrap_or_else(|_| "[]".into());
+                            std::thread::spawn(move || {
+                                let _ = tx.send(ai_generate(provider, base, key, model, prompt, current));
+                            });
+                        }
+                    }
+                    if !self.ai_status.is_empty() {
+                        ui.separator();
+                        ui.label(&self.ai_status);
+                    }
+                });
+            self.show_ai_window = open;
+        }
         if self.show_parts_window {
             let mut open = true;
             let mut delete_idx: Option<usize> = None;
@@ -2006,10 +2506,49 @@ impl eframe::App for CadApp {
             }
             if self.tool == ToolMode::Select && !ctrl_down {
                 if response.drag_started_by(egui::PointerButton::Primary) {
-                    self.drag_select_start = response.interact_pointer_pos();
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let hit_dim = self.entities.iter().find(|e| {
+                            if e.locked {
+                                return false;
+                            }
+                            if let EntityKind::Dimension { start, end, offset, text_offset } = &e.kind {
+                                let tp = self.dimension_text_screen_pos(rect, *start, *end, *offset, *text_offset);
+                                (tp - pos).length() <= 22.0
+                            } else {
+                                false
+                            }
+                        }).map(|e| e.id.clone());
+
+                        if let Some(id) = hit_dim {
+                            self.dragging_dim_text = Some(id.clone());
+                            self.dim_text_drag_pushed = false;
+                            self.selected_ids = vec![id];
+                            self.drag_select_start = None;
+                        } else {
+                            self.drag_select_start = Some(pos);
+                        }
+                    }
+                }
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    if let (Some(id), Some(pos)) = (self.dragging_dim_text.clone(), response.interact_pointer_pos()) {
+                        if !self.dim_text_drag_pushed {
+                            self.push_undo();
+                            self.dim_text_drag_pushed = true;
+                        }
+                        let world_pos = self.to_world(rect, pos);
+                        if let Some(e) = self.entities.iter_mut().find(|e| e.id == id) {
+                            if let EntityKind::Dimension { start, end, offset, text_offset } = &mut e.kind {
+                                let (da, db) = dimension_line_points(*start, *end, *offset);
+                                let mid = Vec2 { x: (da.x + db.x) * 0.5, y: (da.y + db.y) * 0.5 };
+                                *text_offset = Some(Vec2 { x: world_pos.x - mid.x, y: world_pos.y - mid.y });
+                            }
+                        }
+                    }
                 }
                 if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    if let (Some(start), Some(end)) = (self.drag_select_start.take(), response.interact_pointer_pos()) {
+                    if self.dragging_dim_text.take().is_some() {
+                        self.dim_text_drag_pushed = false;
+                    } else if let (Some(start), Some(end)) = (self.drag_select_start.take(), response.interact_pointer_pos()) {
                         if (end - start).length() > 4.0 {
                             let crossing = end.x < start.x;
                             let sel = egui::Rect::from_two_pos(start, end);
@@ -2062,7 +2601,7 @@ impl eframe::App for CadApp {
                             let hit = self.entities.iter().find(|e| match &e.kind {
                                 EntityKind::Line { start, end } => dist_to_segment(pt, *start, *end) <= snap_tol,
                                 EntityKind::Circle { center, radius } => ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol,
-                                EntityKind::Dimension { start, end, offset } => {
+                                EntityKind::Dimension { start, end, offset, text_offset } => {
                                     let (a, b) = dimension_line_points(*start, *end, *offset);
                                     dist_to_segment(pt, a, b) <= snap_tol
                                 }
@@ -2225,7 +2764,7 @@ impl eframe::App for CadApp {
                                         color_override: None,
                                         linetype_override: None,
                                         locked: false,
-                                        kind: EntityKind::Dimension { start, end, offset },
+                                        kind: EntityKind::Dimension { start, end, offset, text_offset: None },
                                     });
                                     self.cmd_log.push(format!("寸法 {:.1} を追加しました。", len));
                                 }
@@ -2246,10 +2785,11 @@ impl eframe::App for CadApp {
                                             start: Vec2 { x: start.x - part.anchor.x + pt.x, y: start.y - part.anchor.y + pt.y },
                                             end: Vec2 { x: end.x - part.anchor.x + pt.x, y: end.y - part.anchor.y + pt.y },
                                         },
-                                        EntityKind::Dimension { start, end, offset } => EntityKind::Dimension {
+                                        EntityKind::Dimension { start, end, offset, text_offset } => EntityKind::Dimension {
                                             start: Vec2 { x: start.x - part.anchor.x + pt.x, y: start.y - part.anchor.y + pt.y },
                                             end: Vec2 { x: end.x - part.anchor.x + pt.x, y: end.y - part.anchor.y + pt.y },
                                             offset,
+                                            text_offset,
                                         },
                                         other => other,
                                     };
@@ -2402,7 +2942,7 @@ impl eframe::App for CadApp {
                         }
                         draw_pattern_polyline(&painter, &pts, linetype, stroke);
                     }
-                    EntityKind::Dimension { start, end, offset } => {
+                    EntityKind::Dimension { start, end, offset, text_offset } => {
                         let (da, db) = dimension_line_points(*start, *end, *offset);
                         let a = self.to_screen(rect, da);
                         let b = self.to_screen(rect, db);
@@ -2430,8 +2970,7 @@ impl eframe::App for CadApp {
                             ));
                         }
                         let dist = (end.x - start.x).hypot(end.y - start.y);
-                        let mid = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-                        let text_pos = mid - perp * 9.0;
+                        let text_pos = self.dimension_text_screen_pos(rect, *start, *end, *offset, *text_offset);
                         painter.text(
                             text_pos,
                             egui::Align2::CENTER_CENTER,
@@ -2579,7 +3118,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.4（自動寸法・DXF保存）",
+        "Manual-CAD v1.5（寸法文字ドラッグ）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

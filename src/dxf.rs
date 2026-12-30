@@ -207,7 +207,7 @@ pub fn write_dxf(layers: &[LayerDef], entities: &[Entity]) -> String {
                 w.f(50, start_angle.to_degrees());
                 w.f(51, end_angle.to_degrees());
             }
-            EntityKind::Dimension { start, end, offset } => {
+            EntityKind::Dimension { start, end, offset, .. } => {
                 let (da, db) = crate::dimension_line_points(*start, *end, *offset);
                 let dist = (end.x - start.x).hypot(end.y - start.y);
                 w.pair(0, "DIMENSION");
@@ -387,7 +387,7 @@ pub fn parse_dxf(text: &str) -> Result<(Vec<LayerDef>, Vec<Entity>), String> {
                             (Some(px), Some(py)) => (-dy * (px - start.x) + dx * (py - start.y)) / len,
                             _ => 15.0,
                         };
-                        push(EntityKind::Dimension { start, end, offset }, &mut entities);
+                        push(EntityKind::Dimension { start, end, offset, text_offset: None }, &mut entities);
                     }
                 }
                 "LWPOLYLINE" => {
