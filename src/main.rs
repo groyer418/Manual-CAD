@@ -162,6 +162,8 @@ struct CadApp {
     focus_command: bool,
     drag_select_start: Option<egui::Pos2>,
     dragging_dim_text: Option<String>,
+    circle_preset_radius: Option<f64>,
+    radius_edit: Option<(String, String)>,
     dim_text_drag_pushed: bool,
     group_choice: [usize; 5],
     open_group: Option<usize>,
@@ -401,6 +403,8 @@ impl Default for CadApp {
             focus_command: false,
             drag_select_start: None,
             dragging_dim_text: None,
+            circle_preset_radius: None,
+            radius_edit: None,
             dim_text_drag_pushed: false,
             group_choice: [0, 0, 0, 0, 0],
             open_group: None,
@@ -1434,6 +1438,28 @@ impl CadApp {
                 return;
             }
         }
+        if self.tool == ToolMode::Circle {
+            let v = raw.trim().trim_start_matches(['R', 'r']).parse::<f64>().ok()
+                .or_else(|| raw.trim().strip_prefix(['D', 'd']).and_then(|x| x.parse::<f64>().ok()).map(|d| d / 2.0));
+            if let Some(r) = v {
+                if r > 0.0 {
+                    if let Some(c) = self.pending_point {
+                        self.push_undo();
+                        let id = self.next_entity_id();
+                        self.entities.push(Entity { id, layer: self.active_layer.clone(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Circle { center: c, radius: r } });
+                        self.pending_point = None;
+                        self.cmd_log.push(format!("円を作図しました（R{}）。", trim_num(r)));
+                    } else {
+                        self.circle_preset_radius = Some(r);
+                        self.cmd_log.push(format!("円の半径R{}。中心をクリックしてください。", trim_num(r)));
+                    }
+                } else {
+                    self.cmd_log.push("半径は正の数値で指定してください。".into());
+                }
+                self.command_input.clear();
+                return;
+            }
+        }
         if self.tool == ToolMode::Offset && self.offset_stage == OffsetStage::Distance {
             if let Ok(d) = raw.parse::<f64>() {
                 if d > 0.0 {
@@ -1460,7 +1486,18 @@ impl CadApp {
             }
             "L" => { self.tool = ToolMode::Line; self.pending_point = None; }
             "XL" => { self.tool = ToolMode::XLine; self.pending_point = None; }
-            "C" => { self.tool = ToolMode::Circle; self.pending_point = None; }
+            "C" => {
+                self.tool = ToolMode::Circle;
+                self.pending_point = None;
+                if let Some(r) = parts.get(1).and_then(|x| x.trim_start_matches(['R', 'r']).parse::<f64>().ok()) {
+                    if r > 0.0 {
+                        self.circle_preset_radius = Some(r);
+                        self.cmd_log.push(format!("円の半径R{}。中心をクリックしてください。", trim_num(r)));
+                    }
+                } else {
+                    self.cmd_log.push("円: 中心をクリック後、半径を数値入力（例 R10）でも決められます。".into());
+                }
+            }
             "TR" => { self.tool = ToolMode::Trim; self.pending_point = None; }
             "I" => { self.tool = ToolMode::InsertPart; self.pending_point = None; }
             "M" | "MOVE" => self.activate_tool(ToolMode::Move),
@@ -2484,6 +2521,39 @@ impl eframe::App for CadApp {
             }
         }
 
+        if let Some((edit_id, mut text)) = self.radius_edit.clone() {
+            let mut open = true;
+            let mut apply = false;
+            egui::Window::new("半径Rの変更").open(&mut open).resizable(false).default_size([260.0, 120.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("半径 R:");
+                    let resp = ui.add_sized([110.0, 26.0], egui::TextEdit::singleline(&mut text));
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { apply = true; }
+                });
+                ui.horizontal(|ui| {
+                    if ui.add_sized([76.0, 26.0], egui::Button::new("変更")).clicked() { apply = true; }
+                    if ui.add_sized([76.0, 26.0], egui::Button::new("閉じる")).clicked() { apply = false; text = String::new(); }
+                });
+            });
+            if apply {
+                if let Ok(r) = text.trim().trim_start_matches(['R', 'r']).parse::<f64>() {
+                    if r > 0.0 {
+                        self.push_undo();
+                        for e in &mut self.entities {
+                            if e.id == edit_id {
+                                match &mut e.kind {
+                                    EntityKind::Circle { radius, .. } | EntityKind::Arc { radius, .. } => *radius = r,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        self.cmd_log.push(format!("半径をR{}に変更しました。", trim_num(r)));
+                        open = false;
+                    }
+                }
+            }
+            self.radius_edit = if open && !text.is_empty() { Some((edit_id, text)) } else { None };
+        }
         egui::TopBottomPanel::bottom("cmd_panel").exact_height(112.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height(62.0).stick_to_bottom(true).show(ui, |ui| {
                 for line in &self.cmd_log {
@@ -2641,6 +2711,25 @@ impl eframe::App for CadApp {
                 self.tool = ToolMode::Select;
             }
 
+            if response.double_clicked_by(egui::PointerButton::Primary) && self.tool == ToolMode::Select && !ctrl_down {
+                if let Some(pt) = hover_world {
+                    let hit = self.entities.iter().find(|e| !e.locked && match &e.kind {
+                        EntityKind::Circle { center, radius } => ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol,
+                        EntityKind::Arc { center, radius, .. } => ((pt.x - center.x).hypot(pt.y - center.y) - radius).abs() <= snap_tol,
+                        _ => false,
+                    }).map(|e| {
+                        let r = match &e.kind {
+                            EntityKind::Circle { radius, .. } | EntityKind::Arc { radius, .. } => *radius,
+                            _ => 0.0,
+                        };
+                        (e.id.clone(), r)
+                    });
+                    if let Some((id, r)) = hit {
+                        self.selected_ids = vec![id.clone()];
+                        self.radius_edit = Some((id, trim_num(r)));
+                    }
+                }
+            }
             if response.clicked_by(egui::PointerButton::Primary) && !ctrl_down {
                 if let Some(pt) = hover_world {
                     match self.tool {
@@ -2691,7 +2780,18 @@ impl eframe::App for CadApp {
                             }
                         }
                         ToolMode::Circle => {
-                            if let Some(c) = self.pending_point {
+                            if self.pending_point.is_none() {
+                                if let Some(r) = self.circle_preset_radius {
+                                    self.push_undo();
+                                    let id = self.next_entity_id();
+                                    self.entities.push(Entity { id, layer: self.active_layer.clone(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Circle { center: pt, radius: r } });
+                                    self.cmd_log.push(format!("円を作図しました（R{}）。続けて中心クリックで同じ半径、Escで終了。", trim_num(r)));
+                                } else {
+                                    self.pending_point = Some(pt);
+                                    self.cmd_log.push("円: 半径をクリックするか、コマンドに R10 のように入力してください。".into());
+                                    self.focus_command = true;
+                                }
+                            } else if let Some(c) = self.pending_point {
                                 let r = (pt.x - c.x).hypot(pt.y - c.y);
                                 if r > 1e-6 {
                                     self.push_undo();
@@ -3165,7 +3265,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.8（ボタン統一）",
+        "Manual-CAD v1.9（円の半径入力）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);

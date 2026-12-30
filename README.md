@@ -4,9 +4,14 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v1.8 画面](docs/Manual-CAD-v1.8-ss.png)
+![Manual-CAD v1.9 画面](docs/Manual-CAD-v1.9-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v1.8.exe](releases/Manual-CAD-v1.8.exe)
+ビルド済みEXE: [Manual-CAD-v1.9.exe](releases/Manual-CAD-v1.9.exe)
+
+## v1.9
+
+- 円の半径をコマンド入力（C R10、中心クリック後にR10/D20）で指定
+- 円・円弧のダブルクリックで半径Rを変更
 
 ## v1.8
 
