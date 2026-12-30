@@ -347,15 +347,25 @@ fn ai_generate(provider: String, base_url: String, api_key: String, model: Strin
     let dir = std::env::temp_dir();
     let body_path = dir.join("manual-cad-ai-body.json");
     std::fs::write(&body_path, body.to_string()).map_err(|e| e.to_string())?;
-    let output = std::process::Command::new("curl.exe")
-        .args(["-sS", "--max-time", "120", "-X", "POST", &url,
-               "-H", "Content-Type: application/json",
-               "-H", &auth_header,
-               "--data-binary", &format!("@{}", body_path.display())])
-        .output()
-        .map_err(|e| format!("curl.exeを実行できません: {}", e))?;
+    // 混雑エラー（503/high demand/429）は少し待って自動再試行する
+    let mut text = String::new();
+    for attempt in 0..4 {
+        let output = std::process::Command::new("curl.exe")
+            .args(["-sS", "--max-time", "120", "-X", "POST", &url,
+                   "-H", "Content-Type: application/json",
+                   "-H", &auth_header,
+                   "--data-binary", &format!("@{}", body_path.display())])
+            .output()
+            .map_err(|e| format!("curl.exeを実行できません: {}", e))?;
+        text = String::from_utf8_lossy(&output.stdout).to_string();
+        let busy = text.contains("high demand") || text.contains("\"code\": 503") || text.contains("\"code\":503")
+            || text.contains("\"code\": 429") || text.contains("\"code\":429") || text.contains("RESOURCE_EXHAUSTED");
+        if !busy || attempt == 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3 * (attempt as u64 + 1)));
+    }
     let _ = std::fs::remove_file(&body_path);
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
     let v: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| format!("API応答を解析できません: {}", &text.chars().take(200).collect::<String>()))?;
     if let Some(err) = v.get("error") {
@@ -3859,7 +3869,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.17（AI高速化）",
+        "Manual-CAD v1.18（AI再試行）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
