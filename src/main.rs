@@ -371,16 +371,7 @@ impl Default for CadApp {
             LayerDef { name: "DIM".into(), color: [255, 220, 110], visible: true, locked: false, linetype: LineType::Solid },
             LayerDef { name: "HIDDEN".into(), color: [200, 200, 200], visible: true, locked: false, linetype: LineType::Dashed },
         ];
-        let entities = vec![
-            Entity { id: "e1".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 } } },
-            Entity { id: "e2".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 } } },
-            Entity { id: "e3".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 100.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 60.0 } } },
-            Entity { id: "e4".into(), layer: "OUTLINE".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Line { start: Vec2 { x: 0.0, y: 60.0 }, end: Vec2 { x: 0.0, y: 0.0 } } },
-            Entity { id: "c1".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 1.0, y: 0.0 } } },
-            Entity { id: "c2".into(), layer: "CENTER".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::XLine { origin: Vec2 { x: 50.0, y: 30.0 }, dir: Vec2 { x: 0.0, y: 1.0 } } },
-            Entity { id: "d1".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 0.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 0.0 }, offset: -15.0, text_offset: None } },
-            Entity { id: "d2".into(), layer: "DIM".into(), color_override: None, linetype_override: None, locked: false, kind: EntityKind::Dimension { start: Vec2 { x: 100.0, y: 0.0 }, end: Vec2 { x: 100.0, y: 60.0 }, offset: -15.0, text_offset: None } },
-        ];
+        let entities: Vec<Entity> = Vec::new(); // 起動時は空図面（サンプルを保存に混ぜない）
         let default_parts = vec![PartDef {
             name: "M6穴マーク".into(),
             anchor: Vec2 { x: 0.0, y: 0.0 },
@@ -811,7 +802,7 @@ impl CadApp {
                         self.layers = layers;
                         self.entities = entities;
                         self.selected_ids.clear();
-                        if let Some(first) = self.layers.first() { self.active_layer = first.name.clone(); }
+                        if let Some(first) = self.layers.iter().find(|l| l.name != "0").or_else(|| self.layers.first()) { self.active_layer = first.name.clone(); }
                         self.current_path = Some(path.clone());
                         self.cmd_log.push(format!("読み込みました: {}（要素{}件）", path.display(), self.entities.len()));
                     }
@@ -834,7 +825,7 @@ impl CadApp {
                                 if !self.parts.iter().any(|p| p.name == part.name) { self.parts.push(part); }
                             }
                             self.selected_ids.clear();
-                            if let Some(first) = self.layers.first() { self.active_layer = first.name.clone(); }
+                            if let Some(first) = self.layers.iter().find(|l| l.name != "0").or_else(|| self.layers.first()) { self.active_layer = first.name.clone(); }
                             self.current_path = Some(path.clone());
                             self.cmd_log.push(format!("読み込みました: {}（要素{}件）", path.display(), self.entities.len()));
                         }
@@ -1723,6 +1714,9 @@ enum IconKind {
     Open,
     Save,
     SaveAs,
+    HiddenAuto,
+    DimAuto,
+    Ai,
 }
 
 /// グループボタン: 本体クリックで現在の工具、右の三角クリックで切り替えメニュー。
@@ -1897,6 +1891,40 @@ fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind, color: e
             painter.line_segment([p(-10.0, 10.0), p(-10.0, -10.0)], s);
             painter.line_segment([p(-10.0, 10.0), p(11.0, 10.0)], s);
             painter.rect_stroke(egui::Rect::from_min_size(p(-10.0, 3.0), egui::vec2(7.0, 7.0)), 0.0, thin);
+        }
+
+        IconKind::HiddenAuto => {
+            // 外形＋破線の隠れ線
+            painter.rect_stroke(egui::Rect::from_min_max(p(-12.0, -9.0), p(12.0, 9.0)), 0.0, s);
+            for x in [-5.0, 5.0] {
+                for (y0, y1) in [(-9.0, -5.0), (-2.0, 2.0), (5.0, 9.0)] {
+                    painter.line_segment([p(x, y0), p(x, y1)], thin);
+                }
+            }
+        }
+        IconKind::DimAuto => {
+            // 寸法線＋自動の星
+            painter.line_segment([p(-12.0, -4.0), p(-12.0, 9.0)], thin);
+            painter.line_segment([p(8.0, -4.0), p(8.0, 9.0)], thin);
+            painter.line_segment([p(-12.0, 4.0), p(8.0, 4.0)], s);
+            painter.line_segment([p(-12.0, 4.0), p(-7.0, 1.0)], s);
+            painter.line_segment([p(-12.0, 4.0), p(-7.0, 7.0)], s);
+            painter.line_segment([p(8.0, 4.0), p(3.0, 1.0)], s);
+            painter.line_segment([p(8.0, 4.0), p(3.0, 7.0)], s);
+            let star = egui::Stroke::new(1.8_f32, egui::Color32::from_rgb(255, 200, 90));
+            painter.line_segment([p(10.0, -11.0), p(10.0, -5.0)], star);
+            painter.line_segment([p(7.0, -8.0), p(13.0, -8.0)], star);
+        }
+        IconKind::Ai => {
+            // 吹き出し＋星
+            painter.rect_stroke(egui::Rect::from_min_max(p(-12.0, -10.0), p(12.0, 6.0)), 3.0, s);
+            painter.line_segment([p(-5.0, 6.0), p(-8.0, 12.0)], s);
+            painter.line_segment([p(-8.0, 12.0), p(2.0, 6.0)], s);
+            let star = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 200, 90));
+            painter.line_segment([p(0.0, -7.0), p(0.0, 3.0)], star);
+            painter.line_segment([p(-5.0, -2.0), p(5.0, -2.0)], star);
+            painter.line_segment([p(-3.5, -5.5), p(3.5, 1.5)], star);
+            painter.line_segment([p(3.5, -5.5), p(-3.5, 1.5)], star);
         }
         IconKind::Open => {
             // フォルダ
@@ -2127,9 +2155,9 @@ impl eframe::App for CadApp {
                     self.redo();
                 }
                 ui.separator();
-                if ui.add_sized([84.0, 58.0], egui::Button::new("隠れ線自動\nHL")).clicked() { self.generate_hidden_lines(); }
-                if ui.add_sized([84.0, 58.0], egui::Button::new("寸法自動\nAUTODIM")).clicked() { self.generate_outer_dims(); }
-                if ui.add_sized([84.0, 58.0], egui::Button::new("AI連携")).clicked() { self.show_ai_window = true; }
+                if tool_button(ui, false, "隠れ線自動", "HL", IconKind::HiddenAuto).clicked() { self.generate_hidden_lines(); }
+                if tool_button(ui, false, "寸法自動", "AUTODIM", IconKind::DimAuto).clicked() { self.generate_outer_dims(); }
+                if tool_button(ui, self.show_ai_window, "AI連携", "AI", IconKind::Ai).clicked() { self.show_ai_window = true; }
             });
             ui.separator();
             egui::ScrollArea::horizontal().max_height(96.0).show(ui, |ui| {
@@ -3137,7 +3165,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.7（画層変更）",
+        "Manual-CAD v1.8（ボタン統一）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
