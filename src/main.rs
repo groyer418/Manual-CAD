@@ -367,8 +367,8 @@ fn ai_generate_once(provider: String, base_url: String, api_key: String, model: 
     let instruction = [
         "あなたは2D CADの図面コード生成器です。単位mm、X右・Y上。次の形式の要素JSON配列だけを返してください。説明文やコードフェンスは禁止。",
         "要素形式の例: {\"id\":\"e1\",\"layer\":\"OUTLINE\",\"color_override\":null,\"linetype_override\":null,\"locked\":false,\"kind\":{\"type\":\"line\",\"start\":{\"x\":0,\"y\":0},\"end\":{\"x\":100,\"y\":0}}}",
-        "kindの種類: line{start,end} / x_line{origin,dir} / circle{center,radius} / arc{center,radius,start_angle,end_angle}（角度rad、反時計回り） / dimension{start,end,offset} / radius_dim{center,point} / diameter_dim{center,point} / angle_dim{vertex,p1,p2}",
-        "layer: OUTLINE(外形) / CENTER(中心線) / PROJ(投影線) / DIM(寸法) / HIDDEN(隠れ線)。直径指定はradius=直径/2に換算。全座標を数値で書く。idは重複させない。",
+        "kindの種類: line{start,end} / x_line{origin,dir} / circle{center,radius} / arc{center,radius,start_angle,end_angle}（角度rad、反時計回り） / dimension{start,end,offset}（offsetは数値1つ。{x,y}形式にしない） / radius_dim{center,point} / diameter_dim{center,point} / angle_dim{vertex,p1,p2}",
+        "layer: OUTLINE(外形) / CENTER(中心線) / PROJ(投影線) / DIM(寸法) / HIDDEN(隠れ線)。直径指定はradius=直径/2に換算。全座標を数値で書く。座標は{x:数値,y:数値}形式で、[x,y]配列にしない。数値を文字列にしない。offset・radius・height・角度は数値1つ。idは重複させない。",
         &if current_json == "[]" { "現在の図面要素: なし".to_string() } else { format!("現在の図面要素: {}", current_json) },
         &format!("指示: {}", prompt),
         "寸法の指示がある場合は必ずdimension要素を追加すること。寸法線は図形や他の線と重ならない位置に置く: 外形寸法は図形の外側15〜30mm離し、複数の寸法線はoffsetを15mmずつずらして段違いにする。円・穴には直径寸法(diameter_dim)で統一し、半径寸法(radius_dim)は円弧・フィレットだけに使う（直径と半径を混ぜない）、穴位置は中心座標の寸法で示す。隠れ線・段差・肩の位置も寸法で示すこと（側面図で隠れ線だけあって寸法がない状態にしない）。各面ごとに、形状が寸法だけで再現できるか確認して不足分を補う。",
@@ -429,7 +429,43 @@ fn ai_generate_once(provider: String, base_url: String, api_key: String, model: 
     }
     let reply = reply_owned.as_str();
     let cleaned = reply.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let entities: Vec<Entity> = serde_json::from_str(cleaned)
+    // AIの形式ゆれを吸収: offsetが{x,y}、座標が[ x, y ]、数値が文字列など
+    let mut root: serde_json::Value = serde_json::from_str(cleaned)
+        .map_err(|e| format!("図面JSONの解析に失敗: {}", e))?;
+    fn fix(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    if k == "offset" {
+                        if let serde_json::Value::Object(o) = val {
+                            let n = o.get("x").and_then(|x| x.as_f64())
+                                .or_else(|| o.get("y").and_then(|y| y.as_f64())).unwrap_or(15.0);
+                            *val = serde_json::json!(n);
+                        }
+                    }
+                    if ["start", "end", "center", "point", "vertex", "p1", "p2", "pos", "origin", "dir", "text_offset"].contains(&k.as_str()) {
+                        if let serde_json::Value::Array(a) = val {
+                            let x = a.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let y = a.get(1).and_then(|y| y.as_f64()).unwrap_or(0.0);
+                            *val = serde_json::json!({"x": x, "y": y});
+                        } else if let Some(n) = val.as_f64() {
+                            *val = serde_json::json!({"x": n, "y": 0.0});
+                        }
+                    }
+                    if ["radius", "height", "start_angle", "end_angle"].contains(&k.as_str()) {
+                        if let Some(t) = val.as_str() {
+                            if let Ok(n) = t.parse::<f64>() { *val = serde_json::json!(n); }
+                        }
+                    }
+                    fix(val);
+                }
+            }
+            serde_json::Value::Array(a) => { for item in a { fix(item); } }
+            _ => {}
+        }
+    }
+    fix(&mut root);
+    let entities: Vec<Entity> = serde_json::from_value(root)
         .map_err(|e| format!("図面JSONの解析に失敗: {}", e))?;
     // 検証: ID重複・座標の有限性
     let mut ids = std::collections::HashSet::new();
@@ -887,7 +923,7 @@ impl CadApp {
         // 補わないと中身DXFの無拡張子ファイルになり、開く側がJSONとして読んで失敗する。
         let owned;
         let path = if path.extension().is_none() {
-            owned = path.with_extension("dxf");
+            owned = path.with_extension("json");
             &owned
         } else {
             path
@@ -920,9 +956,9 @@ impl CadApp {
     /// 名前を付けて保存（Ctrl+Shift+S）。既定はDXF。
     fn save_as(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("DXF図面", &["dxf"])
             .add_filter("Manual-CAD図面(JSON)", &["json"])
-            .set_file_name("drawing.dxf")
+            .add_filter("DXF図面", &["dxf"])
+            .set_file_name("drawing.json")
             .save_file()
         else { return; };
         self.save_to_path(&path);
@@ -1693,6 +1729,7 @@ impl CadApp {
                 }
             }
             "SAVEJSON" | "JSON" => self.save_native(),
+            "DXF" | "SAVEDXF" => self.export_dxf(),
             "BR" | "BREAK" => {
                 self.tool = ToolMode::Break;
                 self.cmd_log.push("分割: 線分の分けたい位置をクリックしてください。".into());
@@ -2670,9 +2707,9 @@ impl eframe::App for CadApp {
                         if tool_button(ui, false, "開く", "Ctrl+O", IconKind::Open).clicked() { self.open_file(); }
                         if tool_button(ui, false, "上書き保存", "Ctrl+S", IconKind::Save).clicked() { self.save_overwrite(); }
                         if tool_button(ui, false, "名前を付けて", "Ctrl+Shift+S", IconKind::SaveAs).clicked() { self.save_as(); }
-                        if tool_button(ui, false, "JSON保存", "JSON", IconKind::Save).clicked() { self.save_native(); }
+                        if tool_button(ui, false, "DXF保存", "DXF", IconKind::Save).clicked() { self.export_dxf(); }
                     });
-                    ui.add_sized([210.0, 16.0], egui::Label::new("ファイル（既定DXF）"));
+                    ui.add_sized([210.0, 16.0], egui::Label::new("ファイル（既定JSON）"));
                 });
                 ui.separator();
                 // 画層（AutoCADの画層パネル相当を上に配置）
@@ -4080,7 +4117,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.19",
+        "Manual-CAD v1.20",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
