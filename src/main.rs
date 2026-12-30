@@ -1288,262 +1288,6 @@ impl CadApp {
         self.cmd_log.push("全体表示にしました。".into());
     }
 
-    fn generate_outer_dims(&mut self) {
-        // 対象: 選択があれば選択要素、なければ中心線・投影線・隠れ線・寸法を除く図形
-        let use_selection = !self.selected_ids.is_empty();
-        let mut xs: Vec<f64> = Vec::new();
-        let mut ys: Vec<f64> = Vec::new();
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for e in &self.entities {
-            if use_selection {
-                if !self.selected_ids.contains(&e.id) { continue; }
-            } else if matches!(e.layer.as_str(), "DIM" | "CENTER" | "PROJ" | "HIDDEN") {
-                continue;
-            }
-            match &e.kind {
-                EntityKind::Line { start, end } => {
-                    for q in [start, end] {
-                        xs.push(q.x);
-                        ys.push(q.y);
-                        min_x = min_x.min(q.x); max_x = max_x.max(q.x);
-                        min_y = min_y.min(q.y); max_y = max_y.max(q.y);
-                    }
-                }
-                EntityKind::Circle { center, radius } | EntityKind::Arc { center, radius, .. } => {
-                    xs.push(center.x);
-                    ys.push(center.y);
-                    min_x = min_x.min(center.x - radius); max_x = max_x.max(center.x + radius);
-                    min_y = min_y.min(center.y - radius); max_y = max_y.max(center.y + radius);
-                }
-                _ => {}
-            }
-        }
-        if !min_x.is_finite() {
-            self.cmd_log.push("寸法自動: 対象図形がありません（中心線だけでは寸法は付きません）。".into());
-            return;
-        }
-        let dedupe = |mut v: Vec<f64>, lo: f64, hi: f64| -> Vec<f64> {
-            v.push(lo);
-            v.push(hi);
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let mut out: Vec<f64> = Vec::new();
-            for x in v {
-                if out.last().map_or(true, |l: &f64| (x - l).abs() > 0.01) {
-                    out.push(x);
-                }
-            }
-            out
-        };
-        let xs = dedupe(xs, min_x, max_x);
-        let ys = dedupe(ys, min_y, max_y);
-        self.push_undo();
-        self.entities.retain(|e| !(e.layer == "DIM" && !e.locked && e.id.starts_with("autodim_")));
-        let mut n = 0usize;
-        let mut add_dim = |entities: &mut Vec<Entity>, start: Vec2, end: Vec2, offset: f64, n: &mut usize| {
-            *n += 1;
-            entities.push(Entity {
-                id: format!("autodim_{n}"),
-                layer: "DIM".into(),
-                color_override: None,
-                linetype_override: None,
-                locked: false,
-                kind: EntityKind::Dimension { start, end, offset, text_offset: None },
-            });
-        };
-        // 横: 区間寸法（下段）＋全体寸法（さらに下）
-        if xs.len() >= 2 && xs.len() <= 14 {
-            for w in xs.windows(2) {
-                if w[1] - w[0] > 0.01 {
-                    add_dim(&mut self.entities, Vec2 { x: w[0], y: min_y }, Vec2 { x: w[1], y: min_y }, -15.0, &mut n);
-                }
-            }
-            if xs.len() > 2 {
-                add_dim(&mut self.entities, Vec2 { x: min_x, y: min_y }, Vec2 { x: max_x, y: min_y }, -32.0, &mut n);
-            }
-        }
-        // 縦: 区間寸法（右段）＋全体寸法（さらに右）
-        if ys.len() >= 2 && ys.len() <= 14 {
-            for w in ys.windows(2) {
-                if w[1] - w[0] > 0.01 {
-                    add_dim(&mut self.entities, Vec2 { x: max_x, y: w[0] }, Vec2 { x: max_x, y: w[1] }, -15.0, &mut n);
-                }
-            }
-            if ys.len() > 2 {
-                add_dim(&mut self.entities, Vec2 { x: max_x, y: min_y }, Vec2 { x: max_x, y: max_y }, -32.0, &mut n);
-            }
-        }
-        self.cmd_log.push(format!("寸法自動: {}件の寸法を生成しました（中心線は対象外、選択中は選択要素のみ）。", n));
-    }
-
-    fn generate_hidden_lines(&mut self) {
-        if !self.layers.iter().any(|l| l.name == "HIDDEN") {
-            self.layers.push(LayerDef { name: "HIDDEN".into(), color: [200, 200, 200], visible: true, locked: false, linetype: LineType::Dashed });
-        }
-        let mut kinds: Vec<EntityKind> = Vec::new();
-        if !self.selected_ids.is_empty() {
-            for e in &self.entities {
-                if self.selected_ids.contains(&e.id) && e.layer != "HIDDEN" {
-                    match &e.kind {
-                        EntityKind::Line { .. } | EntityKind::Circle { .. } | EntityKind::Arc { .. } => kinds.push(e.kind.clone()),
-                        _ => {}
-                    }
-                }
-            }
-        } else {
-            // 面の検出: 線分・円の外接矩形が重なるものを同じ面にまとめる
-            struct View { min_x: f64, max_x: f64, min_y: f64, max_y: f64, circles: Vec<(Vec2, f64)>, inner_x: Vec<f64>, inner_y: Vec<f64> }
-            let mut boxes: Vec<(f64, f64, f64, f64, Option<(Vec2, f64)>, Option<(Vec2, Vec2)>)> = Vec::new();
-            for e in &self.entities {
-                if ["DIM", "CENTER", "HIDDEN", "PROJ"].contains(&e.layer.as_str()) || e.id.starts_with("autohidden_") { continue; }
-                match &e.kind {
-                    EntityKind::Line { start, end } => boxes.push((start.x.min(end.x), start.x.max(end.x), start.y.min(end.y), start.y.max(end.y), None, Some((*start, *end)))),
-                    EntityKind::Circle { center, radius } => boxes.push((center.x - radius, center.x + radius, center.y - radius, center.y + radius, Some((*center, *radius)), None)),
-                    _ => {}
-                }
-            }
-            let mut views: Vec<View> = Vec::new();
-            let mut assigned: Vec<Vec<usize>> = Vec::new();
-            for (i, b) in boxes.iter().enumerate() {
-                let mut hit: Option<usize> = None;
-                for (vi, v) in views.iter().enumerate() {
-                    if b.0 <= v.max_x + 0.6 && b.1 >= v.min_x - 0.6 && b.2 <= v.max_y + 0.6 && b.3 >= v.min_y - 0.6 { hit = Some(vi); break; }
-                }
-                match hit {
-                    Some(vi) => {
-                        let v = &mut views[vi];
-                        v.min_x = v.min_x.min(b.0); v.max_x = v.max_x.max(b.1);
-                        v.min_y = v.min_y.min(b.2); v.max_y = v.max_y.max(b.3);
-                        assigned[vi].push(i);
-                    }
-                    None => {
-                        views.push(View { min_x: b.0, max_x: b.1, min_y: b.2, max_y: b.3, circles: Vec::new(), inner_x: Vec::new(), inner_y: Vec::new() });
-                        assigned.push(vec![i]);
-                    }
-                }
-            }
-            // 面が広がって隣と重なった場合の再統合（1回だけ）
-            let mut merged = true;
-            while merged {
-                merged = false;
-                'outer: for i in 0..views.len() {
-                    for j in (i + 1)..views.len() {
-                        let (a, b) = (&views[i], &views[j]);
-                        if a.min_x <= b.max_x + 0.6 && a.max_x >= b.min_x - 0.6 && a.min_y <= b.max_y + 0.6 && a.max_y >= b.min_y - 0.6 {
-                            let bv = views.remove(j);
-                            let ba = assigned.remove(j);
-                            let av = &mut views[i];
-                            av.min_x = av.min_x.min(bv.min_x); av.max_x = av.max_x.max(bv.max_x);
-                            av.min_y = av.min_y.min(bv.min_y); av.max_y = av.max_y.max(bv.max_y);
-                            assigned[i].extend(ba);
-                            merged = true;
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-            for (vi, idxs) in assigned.iter().enumerate() {
-                let (vx0, vx1, vy0, vy1) = (views[vi].min_x, views[vi].max_x, views[vi].min_y, views[vi].max_y);
-                for &i in idxs {
-                    if let Some(c) = boxes[i].4 { views[vi].circles.push(c); }
-                    if let Some((s, e)) = boxes[i].5 {
-                        if (s.x - e.x).abs() < 0.01 && s.x > vx0 + 0.6 && s.x < vx1 - 0.6 { views[vi].inner_x.push(s.x); }
-                        if (s.y - e.y).abs() < 0.01 && s.y > vy0 + 0.6 && s.y < vy1 - 0.6 { views[vi].inner_y.push(s.y); }
-                    }
-                }
-            }
-            // 既存線（自動分を除く）: 同じ位置にあれば補完不要
-            let existing: Vec<(Vec2, Vec2)> = self.entities.iter()
-                .filter(|e| !e.id.starts_with("autohidden_"))
-                .filter_map(|e| if let EntityKind::Line { start, end } = &e.kind { Some((*start, *end)) } else { None })
-                .collect();
-            let covered_v = |x: f64, y0: f64, y1: f64| existing.iter().any(|(s, e)| {
-                (s.x - x).abs() <= 0.6 && (e.x - x).abs() <= 0.6
-                    && s.y.min(e.y) <= y0 + (y1 - y0) * 0.25 && s.y.max(e.y) >= y1 - (y1 - y0) * 0.25
-            });
-            let covered_h = |y: f64, x0: f64, x1: f64| existing.iter().any(|(s, e)| {
-                (s.y - y).abs() <= 0.6 && (e.y - y).abs() <= 0.6
-                    && s.x.min(e.x) <= x0 + (x1 - x0) * 0.25 && s.x.max(e.x) >= x1 - (x1 - x0) * 0.25
-            });
-            let mut cand_v: Vec<(f64, f64, f64)> = Vec::new(); // x, y0, y1
-            let mut cand_h: Vec<(f64, f64, f64)> = Vec::new(); // y, x0, x1
-            if views.len() >= 2 {
-                for a in 0..views.len() {
-                    for b in 0..views.len() {
-                        if a == b { continue; }
-                        let (va, vb) = (&views[a], &views[b]);
-                        let x_overlap = va.max_x.min(vb.max_x) - va.min_x.max(vb.min_x);
-                        let y_overlap = va.max_y.min(vb.max_y) - va.min_y.max(vb.min_y);
-                        let x_aligned = x_overlap > 0.5 * (va.max_x - va.min_x).min(vb.max_x - vb.min_x) && y_overlap <= 0.6;
-                        let y_aligned = y_overlap > 0.5 * (va.max_y - va.min_y).min(vb.max_y - vb.min_y) && x_overlap <= 0.6;
-                        if x_aligned {
-                            // 穴（円）由来のみ。対象面に同じ中心の円がある場合はその面では円として見えているので不要
-                            let mut xs: Vec<f64> = Vec::new();
-                            for (c, r) in &va.circles {
-                                if vb.circles.iter().any(|(tc, _)| (tc.x - c.x).abs() <= 0.6) { continue; }
-                                xs.push(c.x - r); xs.push(c.x + r);
-                            }
-                            for x in xs {
-                                if x > vb.min_x + 0.6 && x < vb.max_x - 0.6 && !covered_v(x, vb.min_y, vb.max_y) {
-                                    cand_v.push((x, vb.min_y, vb.max_y));
-                                }
-                            }
-                        }
-                        if y_aligned {
-                            let mut ys: Vec<f64> = Vec::new();
-                            for (c, r) in &va.circles {
-                                if vb.circles.iter().any(|(tc, _)| (tc.y - c.y).abs() <= 0.6) { continue; }
-                                ys.push(c.y - r); ys.push(c.y + r);
-                            }
-                            for y in ys {
-                                if y > vb.min_y + 0.6 && y < vb.max_y - 0.6 && !covered_h(y, vb.min_x, vb.max_x) {
-                                    cand_h.push((y, vb.min_x, vb.max_x));
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if views.len() == 1 {
-                let v = &views[0];
-                for (c, r) in &v.circles {
-                    for x in [c.x - r, c.x + r] {
-                        if x > v.min_x + 0.6 && x < v.max_x - 0.6 && !covered_v(x, v.min_y, v.max_y) { cand_v.push((x, v.min_y, v.max_y)); }
-                    }
-                    for y in [c.y - r, c.y + r] {
-                        if y > v.min_y + 0.6 && y < v.max_y - 0.6 && !covered_h(y, v.min_x, v.max_x) { cand_h.push((y, v.min_x, v.max_x)); }
-                    }
-                }
-            }
-            cand_v.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
-            cand_v.dedup_by(|p, q| (p.0 - q.0).abs() <= 0.6 && (p.1 - q.1).abs() <= 0.6);
-            cand_h.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
-            cand_h.dedup_by(|p, q| (p.0 - q.0).abs() <= 0.6 && (p.1 - q.1).abs() <= 0.6);
-            for (x, y0, y1) in cand_v { kinds.push(EntityKind::Line { start: Vec2 { x, y: y0 }, end: Vec2 { x, y: y1 } }); }
-            for (y, x0, x1) in cand_h { kinds.push(EntityKind::Line { start: Vec2 { x: x0, y }, end: Vec2 { x: x1, y } }); }
-        }
-        if kinds.is_empty() {
-            self.cmd_log.push("隠れ線自動: 補完すべき隠れ線はありませんでした（作図済み、または対象なし）。".into());
-            return;
-        }
-        self.push_undo();
-        self.entities.retain(|e| !(e.layer == "HIDDEN" && !e.locked && e.id.starts_with("autohidden_")));
-        let n = kinds.len();
-        for (i, kind) in kinds.into_iter().enumerate() {
-            self.entities.push(Entity {
-                id: format!("autohidden_{}", i),
-                layer: "HIDDEN".into(),
-                color_override: None,
-                linetype_override: Some(LineType::Dashed),
-                locked: false,
-                kind,
-            });
-        }
-        self.cmd_log.push(format!("隠れ線自動: 漏れていた隠れ線{}件を破線で補完しました（画層「隠れ線」）。", n));
-    }
-
-
     fn join_selected_lines(&mut self) {
         let selected: Vec<Entity> = self.entities.iter()
             .filter(|e| self.selected_ids.contains(&e.id) && !e.locked && matches!(e.kind, EntityKind::Line { .. }))
@@ -1851,12 +1595,6 @@ impl CadApp {
         }
         let parts: Vec<&str> = raw.split_whitespace().collect();
         match parts[0].to_uppercase().as_str() {
-            "AUTODIM" => {
-                self.generate_outer_dims();
-            }
-            "HL" | "HIDDEN" => {
-                self.generate_hidden_lines();
-            }
             "L" => { self.tool = ToolMode::Line; self.pending_point = None; }
             "XL" => { self.tool = ToolMode::XLine; self.pending_point = None; }
             "C" => {
@@ -1990,13 +1728,8 @@ impl CadApp {
         let perp = egui::vec2(-dir.y, dir.x);
         let mid = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
         match text_offset {
-            Some(off) => {
-                let world_mid = Vec2 {
-                    x: (da.x + db.x) * 0.5 + off.x,
-                    y: (da.y + db.y) * 0.5 + off.y,
-                };
-                self.to_screen(rect, world_mid)
-            }
+            // 移動した文字は寸法線中点からの画面ピクセル差で保持（拡大縮小でずれない）
+            Some(off) => egui::pos2(mid.x + off.x as f32, mid.y + off.y as f32),
             None => mid - perp * 9.0,
         }
     }
@@ -2652,7 +2385,7 @@ impl eframe::App for CadApp {
             self.open_file();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete))
-            && (ctx.memory(|m| m.focused().is_none()) || self.command_input.is_empty())
+            && !self.selected_ids.is_empty()
             && !self.show_ai_window && !self.show_parts_window && self.radius_edit.is_none()
         {
             self.delete_selected();
@@ -2749,8 +2482,6 @@ impl eframe::App for CadApp {
                     self.redo();
                 }
                 ui.separator();
-                if tool_button(ui, false, "隠れ線自動", "HL", IconKind::HiddenAuto).clicked() { self.generate_hidden_lines(); }
-                if tool_button(ui, false, "寸法自動", "AUTODIM", IconKind::DimAuto).clicked() { self.generate_outer_dims(); }
                 if tool_button(ui, self.show_ai_window, "AI連携", "AI", IconKind::Ai).clicked() { self.show_ai_window = true; }
             });
             ui.separator();
@@ -3268,8 +2999,11 @@ impl eframe::App for CadApp {
                                 *tp = world_pos;
                             } else if let EntityKind::Dimension { start, end, offset, text_offset } = &mut e.kind {
                                 let (da, db) = dimension_line_points(*start, *end, *offset);
-                                let mid = Vec2 { x: (da.x + db.x) * 0.5, y: (da.y + db.y) * 0.5 };
-                                *text_offset = Some(Vec2 { x: world_pos.x - mid.x, y: world_pos.y - mid.y });
+                                let (pan, zoom) = (self.pan, self.zoom);
+                                let a = egui::pos2(rect.left() + pan.x + da.x as f32 * zoom, rect.top() + pan.y - da.y as f32 * zoom);
+                                let b = egui::pos2(rect.left() + pan.x + db.x as f32 * zoom, rect.top() + pan.y - db.y as f32 * zoom);
+                                let mid = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                                *text_offset = Some(Vec2 { x: (pos.x - mid.x) as f64, y: (pos.y - mid.y) as f64 });
                             }
                         }
                     }
@@ -3366,7 +3100,7 @@ impl eframe::App for CadApp {
                                     // 寸法文字の上でも選択できる
                                     let mid = Vec2 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
                                     let tp = match text_offset {
-                                        Some(off) => Vec2 { x: mid.x + off.x, y: mid.y + off.y },
+                                        Some(off) => Vec2 { x: mid.x + off.x / self.zoom as f64, y: mid.y - off.y / self.zoom as f64 },
                                         None => mid,
                                     };
                                     (pt.x - tp.x).hypot(pt.y - tp.y) <= snap_tol * 3.0
@@ -4124,7 +3858,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Manual-CAD v1.15（起点コピー）",
+        "Manual-CAD v1.16（寸法文字位置）",
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
