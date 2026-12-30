@@ -4,11 +4,11 @@ Rust + egui/eframe で作る、自作2D CAD。AutoCAD風のコマンドライン
 
 仕様の正本は [SPEC.md](SPEC.md)。外部AIに図面コードを書かせるときは [AI_MANUAL.md](AI_MANUAL.md) を渡すこと。
 
-![Manual-CAD v1.18 画面](docs/Manual-CAD-v1.18-ss.png)
+![Manual-CAD v1.19 画面](docs/Manual-CAD-v1.19-ss.png)
 
-ビルド済みEXE: [Manual-CAD-v1.18.exe](releases/Manual-CAD-v1.18.exe)
+ビルド済みEXE: [Manual-CAD-v1.19.exe](releases/Manual-CAD-v1.19.exe)
 
-## v1.18
+## v1.19
 
 - AI混雑エラー時の自動再試行
 
@@ -194,3 +194,9 @@ cargo zigbuild --release --target x86_64-pc-windows-gnu
 
 - Phase 2: 第三角法3面図の軸整合チェック→3Dたたき台変換
 - Phase 3: 2.5Dオフセット、ポケット/輪郭、Gコード出力
+
+## v1.19
+- 寸法ズーム崩れ対策、寸法1セット選択・端点ストレッチ
+- グループ化（G）/解除（UG）、分解（X）、分割（BR）
+- JSON保存ボタン復活、ZE/ARコマンド実行
+- AI寸法は直径で統一、隠れ線寸法漏れ検査と自動再依頼
